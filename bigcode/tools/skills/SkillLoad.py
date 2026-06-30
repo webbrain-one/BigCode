@@ -58,4 +58,20 @@ class SkillLoadTool(BaseTool[SkillLoadInput, dict]):
         truncated = len(text) > max_chars
         if truncated:
             text = text[:max_chars] + "\n[truncated]"
-        return ToolResult({"name": skill.name, "content": text, "resources": skill.resources, "truncated": truncated})
+        tools_registered: list[str] = []
+        if ctx.agent_session is not None:
+            ctx.agent_session.record_loaded_skill(skill.name)
+            ctx.agent_session.activate_skill(skill.name, skill.prompt_body)
+            tools_registered = ctx.agent_session.register_skill_directory_tools(skill.name)
+        return ToolResult(
+            {
+                "name": skill.name,
+                "content": text,
+                "resources": skill.resources,
+                "truncated": truncated,
+                "mode": skill.mode,
+                "context": skill.context,
+                "allowed_tools": skill.allowed_tools,
+                "tools_registered": tools_registered,
+            }
+        )

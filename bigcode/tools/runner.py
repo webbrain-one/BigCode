@@ -1,6 +1,6 @@
 """工具执行调度器。
 
-学习思路：模型返回 tool_use 后会进入这里，按校验、hook、权限、执行、截断、记录元数据的顺序处理。
+学习思路：模型返回 tool_use 后会进入这里，按校验、权限、执行、截断、记录元数据的顺序处理。
 """
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from typing import Any, AsyncIterator
 
 from pydantic import ValidationError
 
-from bigcode.hooks.models import HookInput
+from bigcode.hooks import HookContext, LifecycleEvent, ToolRejectedError
 
 from .base import PermissionDecision, ToolExecutionContext, ToolRunResult
 from .artifacts import serialized_chars
@@ -47,7 +47,7 @@ class _ShellCommandParts:
 class ToolRunner:
     """统一执行工具调用的调度器。
 
-    它负责并发安全判断、输入校验、hook、权限询问、真正调用工具、截断大结果和事件上报。
+    它负责并发安全判断、输入校验、权限询问、真正调用工具、截断大结果和事件上报。
     """
     def __init__(self, registry: ToolRegistry) -> None:
         """保存工具注册表，后续执行工具时按 name 从这里查找实现。"""
@@ -142,7 +142,7 @@ class ToolRunner:
     async def run_one_stream(self, tool_use: ToolUse, ctx: ToolExecutionContext) -> AsyncIterator[Any]:
         """执行单个工具调用的完整流程。
 
-        阅读这个方法能看到工具系统的主链路：找工具、Pydantic 校验、hook、权限、call、截断和 PostToolUse。
+        阅读这个方法能看到工具系统的主链路：找工具、Pydantic 校验、权限、call、截断和结果收口。
         """
         self._ensure_registry_context(ctx)
         started = time.perf_counter()
@@ -154,27 +154,19 @@ class ToolRunner:
         # 所以这里必须把未知工具转换成普通 ToolRunResult 错误。
         tool = self.registry.get(tool_use.name)
         if tool is None:
-            for event in self._finish(
-                tool_use,
-                ctx,
-                started,
-                tool_use.name,
-                ToolRunResult(
-                    tool_use.id,
-                    tool_use.name,
-                    is_error=True,
-                    error_message=f"Unknown tool: {tool_use.name}",
-                    metadata={"unknown_tool": True},
-                ),
-            ):
+            run_result = self._unknown_tool_result(tool_use)
+            for event in self._finish(tool_use, ctx, started, tool_use.name, run_result):
                 yield event
-            yield ToolRunResult(
-                tool_use.id,
-                tool_use.name,
-                is_error=True,
-                error_message=f"Unknown tool: {tool_use.name}",
-                metadata={"unknown_tool": True},
+            yield run_result
+            return
+        if self.registry.is_deferred(tool) and tool.name not in self.registry.discovered_tool_names():
+            run_result = self._unknown_tool_result(
+                tool_use,
+                message=f"Unknown tool: {tool_use.name}. Load deferred tools with Tool_Search before calling them.",
             )
+            for event in self._finish(tool_use, ctx, started, tool_use.name, run_result):
+                yield event
+            yield run_result
             return
         try:
             # 第二步：用工具自己的 Pydantic input_model 校验参数。
@@ -214,6 +206,21 @@ class ToolRunner:
                 tool.name,
                 run_result,
             ):
+                yield event
+            yield run_result
+            return
+
+        hook_ctx = _hook_context(LifecycleEvent.PRE_TOOL_USE.value, tool.name, input_model.model_dump())
+        rejected = await self._run_pre_tool_hooks(hook_ctx, ctx)
+        if rejected is not None:
+            run_result = ToolRunResult(
+                tool_use.id,
+                tool.name,
+                is_error=True,
+                error_message=rejected.reason or f"Tool rejected by hook {rejected.hook_id}.",
+                metadata={"hook_rejected": True, "hook_id": rejected.hook_id},
+            )
+            for event in self._finish(tool_use, ctx, started, tool.name, run_result):
                 yield event
             yield run_result
             return
@@ -297,24 +304,7 @@ class ToolRunner:
         self._offload_large_result(run_result, tool.max_result_chars, ctx)
         run_result = limit_tool_run_result(run_result, tool.max_result_chars)
         self._record_metadata_carryover(tool.name, input_model.model_dump(), run_result, ctx)
-        if ctx.hook_bus:
-            # PostToolUse hook 只能观察执行结果；当前实现不使用它修改 run_result。
-            await ctx.hook_bus.emit(
-                "PostToolUse",
-                HookInput(
-                    hook_event_name="PostToolUse",
-                    session_id=ctx.session_id,
-                    cwd=str(ctx.cwd),
-                    permission_mode=ctx.permission_context.mode,
-                    payload={
-                        "tool_name": tool.name,
-                        "tool_input": input_model.model_dump(),
-                        "tool_use_id": tool_use.id,
-                        "tool_result": run_result.output.data if run_result.output else None,
-                        "is_error": run_result.is_error,
-                    },
-                ),
-            )
+        await self._run_post_tool_hooks(tool.name, input_model.model_dump(), run_result, ctx)
         for event in self._finish(tool_use, ctx, started, tool.name, run_result):
             yield event
         yield run_result
@@ -335,6 +325,38 @@ class ToolRunner:
             ),
             ToolRunResult(tool_use.id, tool_use.name, is_error=True, error_message="Aborted."),
         ]
+
+    def _unknown_tool_result(self, tool_use: ToolUse, *, message: str | None = None) -> ToolRunResult[Any]:
+        """Build the standard unknown-tool result used for absent or undiscovered tools."""
+        return ToolRunResult(
+            tool_use.id,
+            tool_use.name,
+            is_error=True,
+            error_message=message or f"Unknown tool: {tool_use.name}",
+            metadata={"unknown_tool": True},
+        )
+
+    async def _run_pre_tool_hooks(self, hook_ctx: HookContext, ctx: ToolExecutionContext) -> ToolRejectedError | None:
+        if ctx.hook_engine is None:
+            return None
+        return await ctx.hook_engine.run_pre_tool_hooks(hook_ctx)
+
+    async def _run_post_tool_hooks(
+        self,
+        tool_name: str,
+        tool_args: dict[str, Any],
+        run_result: ToolRunResult[Any],
+        ctx: ToolExecutionContext,
+    ) -> None:
+        if ctx.hook_engine is None:
+            return
+        hook_ctx = _hook_context(LifecycleEvent.POST_TOOL_USE.value, tool_name, tool_args)
+        hook_ctx.message = _tool_result_message(run_result)
+        hook_ctx.error = run_result.error_message if run_result.is_error else ""
+        try:
+            await ctx.hook_engine.run_hooks(LifecycleEvent.POST_TOOL_USE.value, hook_ctx)
+        except Exception:
+            return
 
     def _finish(
         self,
@@ -358,7 +380,10 @@ class ToolRunner:
                 tool_name=tool_name,
                 is_error=result.is_error,
                 duration_ms=duration_ms,
-                metadata={"truncated": bool(result.metadata.get("truncated"))},
+                metadata={
+                    "truncated": bool(result.metadata.get("truncated") or (result.output and result.output.metadata.get("truncated"))),
+                    "status": result.metadata.get("status") or (result.output.metadata.get("status") if result.output else None),
+                },
             )
         ]
         if result.is_error:
@@ -385,31 +410,6 @@ class ToolRunner:
         if ctx.permission_context.mode == "dontAsk" or ctx.permission_context.should_avoid_permission_prompts:
             return False, "mode"
         if ctx.is_non_interactive_session:
-            if ctx.hook_bus:
-                agg = await ctx.hook_bus.emit(
-                    "PermissionRequest",
-                    HookInput(
-                        hook_event_name="PermissionRequest",
-                        session_id=ctx.session_id,
-                        cwd=str(ctx.cwd),
-                        permission_mode=ctx.permission_context.mode,
-                        payload={
-                            "tool_name": tool.name,
-                            "tool_input": input_model.model_dump(),
-                            "permission_decision": {
-                                "behavior": decision.behavior,
-                                "message": decision.message,
-                                "reason": decision.reason,
-                                "rule": decision.rule,
-                                "decision_reason": decision.decision_reason,
-                            },
-                        },
-                    ),
-                )
-                if agg.decision == "approve":
-                    return True, "hook"
-                if agg.decision == "block":
-                    return False, "hook"
             return False, "non_interactive"
         lines = approval_lines or _permission_approval_lines(tool.name, input_model.model_dump(), ctx)
         for line in lines:
@@ -489,6 +489,27 @@ class ToolRunner:
                 ctx.agent_session.record_last_verification(command=command, exit_code=exit_code)
 
 
+def _hook_context(event: str, tool_name: str, tool_args: dict[str, Any]) -> HookContext:
+    file_path = tool_args.get("file_path") or tool_args.get("path") or ""
+    return HookContext(
+        event_name=event,
+        tool_name=tool_name,
+        tool_args=tool_args,
+        file_path=str(file_path) if file_path is not None else "",
+    )
+
+
+def _tool_result_message(run_result: ToolRunResult[Any]) -> str:
+    if run_result.is_error:
+        return run_result.error_message
+    if run_result.output is None:
+        return ""
+    try:
+        return json.dumps(run_result.output.data, ensure_ascii=False, sort_keys=True)
+    except TypeError:
+        return str(run_result.output.data)
+
+
 async def _approve_line(line: str, ctx: ToolExecutionContext) -> bool:
     """审批单行动作；交互式 UI 可通过 context 注入 transient prompt。"""
     if ctx.approval_cache is not None and line in ctx.approval_cache:
@@ -550,7 +571,7 @@ def _permission_approval_lines(tool_name: str, data: dict[str, Any], ctx: ToolEx
     if tool_name == "WebSearch":
         return [f"Approve WebSearch: {_inline_preview(data.get('query') or '(empty)')} ?"]
     if tool_name == "Agent":
-        subagent_type = data.get("subagent_type") or "general-purpose"
+        subagent_type = data.get("subagent_type") or "fork"
         return [f"Approve Agent: {subagent_type} ?"]
     path_value = data.get("file_path") or data.get("path")
     if path_value:
@@ -583,7 +604,7 @@ def _permission_summary(tool_name: str, data: dict[str, Any], ctx: ToolExecution
         return _external_permission_summary(tool_name, data)
 
     if tool_name == "Agent":
-        subagent_type = data.get("subagent_type") or "general-purpose"
+        subagent_type = data.get("subagent_type") or "fork"
         background = bool(data.get("background") or data.get("run_in_background"))
         description = data.get("description") or data.get("prompt") or ""
         mode = "后台" if background else "同步"
@@ -755,17 +776,8 @@ def _git_bash_action(parts: list[str], segment: str) -> str:
 
 def _external_permission_summary(tool_name: str, data: dict[str, Any]) -> str:
     """把 MCP 工具调用压缩成一句话。"""
-    server = data.get("server")
-    if tool_name == "ExternalResourceList":
-        suffix = f"（server: {server}）" if server else ""
-        return f"需要列出外部 MCP 资源{suffix}"
-    if tool_name == "ExternalResourceRead":
-        return f"需要读取外部 MCP 资源：{_inline_preview(data.get('uri') or '(missing)')}"
-    if tool_name == "ExternalPromptList":
-        suffix = f"（server: {server}）" if server else ""
-        return f"需要列出外部 MCP Prompt{suffix}"
-    if tool_name == "ExternalPromptGet":
-        return f"需要获取外部 MCP Prompt：{_inline_preview(data.get('name') or '(missing)')}"
+    if tool_name == "McpTool":
+        return "需要查看 MCP 服务概览"
     return f"需要使用 {tool_name}"
 
 

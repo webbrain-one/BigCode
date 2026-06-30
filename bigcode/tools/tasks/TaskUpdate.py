@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from pydantic import BaseModel
 
-from bigcode.hooks.models import HookInput
 from bigcode.tasks.models import TaskStatus
 from bigcode.tools.base import BaseTool, PermissionDecision, ToolExecutionContext, ToolResult, ValidationResult
 from bigcode.tools.permission_helpers import allow_with_mode_policy
@@ -55,19 +54,7 @@ class TaskUpdateTool(BaseTool[TaskUpdateInput, dict]):
     async def call(self, input: TaskUpdateInput, ctx: ToolExecutionContext, on_progress=None) -> ToolResult[dict]:
         list_id = task_list_id(ctx)
         store = task_store(ctx)
-        previous = store.get(list_id, input.id)
         task = store.update(list_id, input.id, input)
         if not task:
             raise RuntimeError(f"Task {input.id} does not exist.")
-        if ctx.hook_bus:
-            await ctx.hook_bus.emit(
-                "TaskUpdated",
-                HookInput(
-                    "TaskUpdated",
-                    ctx.session_id,
-                    str(ctx.cwd),
-                    ctx.permission_context.mode,
-                    payload={"task": task, "previous_task": previous, "task_list_id": list_id},
-                ),
-            )
         return ToolResult({"task": task})

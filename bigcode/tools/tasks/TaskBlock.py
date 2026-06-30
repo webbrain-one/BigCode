@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from pydantic import BaseModel
 
-from bigcode.hooks.models import HookInput
 from bigcode.tools.base import BaseTool, PermissionDecision, ToolExecutionContext, ToolResult, ValidationResult
 from bigcode.tools.permission_helpers import allow_with_mode_policy
 
@@ -47,17 +46,5 @@ class TaskBlockTool(BaseTool[TaskBlockInput, dict]):
     async def call(self, input: TaskBlockInput, ctx: ToolExecutionContext, on_progress=None) -> ToolResult[dict]:
         list_id = task_list_id(ctx)
         store = task_store(ctx)
-        previous_target = store.get(list_id, input.to_task_id)
         source, target = store.block_task(list_id, input.from_task_id, input.to_task_id)
-        if ctx.hook_bus:
-            await ctx.hook_bus.emit(
-                "TaskUpdated",
-                HookInput(
-                    "TaskUpdated",
-                    ctx.session_id,
-                    str(ctx.cwd),
-                    ctx.permission_context.mode,
-                    payload={"task": target, "previous_task": previous_target, "task_list_id": list_id},
-                ),
-            )
         return ToolResult({"from_task": source, "to_task": target})

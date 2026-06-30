@@ -68,6 +68,18 @@ class CommandRegistry:
         for alias in aliases:
             self._alias_map[alias] = name
 
+    def unregister(self, name: str) -> bool:
+        normalized = _normalize_name(name)
+        canonical = normalized if normalized in self._commands else self._alias_map.get(normalized)
+        if canonical is None:
+            return False
+        command = self._commands.pop(canonical, None)
+        if command is None:
+            return False
+        for alias in command.aliases:
+            self._alias_map.pop(alias, None)
+        return True
+
     def find(self, name: str) -> Command | None:
         normalized = _normalize_name(name)
         if normalized in self._commands:

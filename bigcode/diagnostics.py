@@ -1,6 +1,6 @@
 """实现 bigcode doctor 诊断命令。
 
-学习思路：它逐项检查配置、工作区、模型、工具、技能、hook、MCP 和 provider 探测结果，并渲染成人能读的报告。
+学习思路：它逐项检查配置、工作区、模型、工具、技能、MCP 和 provider 探测结果，并渲染成人能读的报告。
 """
 from __future__ import annotations
 

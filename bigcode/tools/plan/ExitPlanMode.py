@@ -4,7 +4,6 @@ import asyncio
 
 from pydantic import BaseModel
 
-from bigcode.hooks.models import HookInput
 from bigcode.tools.base import BaseTool, PermissionDecision, ToolExecutionContext, ToolResult, ValidationResult
 from bigcode.tools.permission_helpers import allow_with_mode_policy
 
@@ -61,17 +60,6 @@ class ExitPlanModeTool(BaseTool[ExitPlanModeInput, dict]):
         ctx.plan_state.has_exited_plan_mode = True
         ctx.plan_state.needs_exit_attachment = True
         ctx.permission_context.mode = ctx.plan_state.pre_plan_permission_mode or "default"
-        if ctx.hook_bus:
-            await ctx.hook_bus.emit(
-                "PlanModeExit",
-                HookInput(
-                    "PlanModeExit",
-                    ctx.session_id,
-                    str(ctx.cwd),
-                    ctx.permission_context.mode,
-                    payload={"approved_plan": plan, "approval_result": "approved"},
-                ),
-            )
         return ToolResult({"approved": True, "active": False})
 
 

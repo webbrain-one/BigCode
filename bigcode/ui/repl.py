@@ -8,7 +8,7 @@ import threading
 from typing import Any
 
 from bigcode.commands import CommandContext, CommandRegistry, parse_command
-from bigcode.commands.handlers import register_all_commands
+from bigcode.commands.handlers import register_all_commands, register_skill_commands
 
 from .console import BigCodeTUI
 from .prompt import BigCodePromptUI, read_yes_no_plain
@@ -23,6 +23,8 @@ class BigCodeRepl:
         self.ui = ui or BigCodeTUI(enabled=True)
         self.command_registry = CommandRegistry()
         register_all_commands(self.command_registry)
+        self._dynamic_skill_command_names: set[str] = set()
+        self.refresh_skill_commands()
         self.prompt_ui: BigCodePromptUI | None = None
         self._terminal_input_busy = threading.Event()
         self._renderer: BigCodeStreamRenderer | None = None
@@ -227,6 +229,17 @@ class BigCodeRepl:
     def _command_context(self, args: str) -> CommandContext:
         return CommandContext(args=args, session=self.session, ui=self.ui, repl=self)
 
+    def refresh_skill_commands(self) -> None:
+        for name in list(self._dynamic_skill_command_names):
+            self.command_registry.unregister(name)
+        self._dynamic_skill_command_names.clear()
+        registry = getattr(self.session, "skill_registry", None)
+        if registry is None:
+            return
+        skills = [(skill.name, skill.description) for skill in registry.list()]
+        added = register_skill_commands(self.command_registry, skills)
+        self._dynamic_skill_command_names.update(added)
+
     def status_rows(self) -> dict[str, Any]:
         """Build rows for /status."""
         return self._status_rows()
@@ -240,6 +253,7 @@ class BigCodeRepl:
             "permission mode": self.session.permission_context.mode,
             "messages": len(self.session.messages),
             "loaded skills": ", ".join(sorted(self.session.loaded_skills)) if self.session.loaded_skills else "(none)",
+            "active skills": ", ".join(self.session.active_skill_names()) if hasattr(self.session, "active_skill_names") and self.session.active_skill_names() else "(none)",
         }
         if self.session.last_verification:
             rows["last verification"] = f"{self.session.last_verification.get('command')} (exit {self.session.last_verification.get('exit_code')})"

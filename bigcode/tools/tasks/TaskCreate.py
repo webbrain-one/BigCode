@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from pydantic import BaseModel
 
-from bigcode.hooks.models import HookInput
 from bigcode.tools.base import BaseTool, PermissionDecision, ToolExecutionContext, ToolResult, ValidationResult
 from bigcode.tools.permission_helpers import allow_with_mode_policy
 
@@ -50,10 +49,4 @@ class TaskCreateTool(BaseTool[TaskCreateInput, dict]):
         list_id = task_list_id(ctx)
         store = task_store(ctx)
         task_id = store.create(list_id, input)
-        task = store.get(list_id, task_id)
-        if ctx.hook_bus:
-            await ctx.hook_bus.emit(
-                "TaskCreated",
-                HookInput("TaskCreated", ctx.session_id, str(ctx.cwd), ctx.permission_context.mode, payload={"task": task, "task_list_id": list_id}),
-            )
         return ToolResult({"task": {"id": task_id, "subject": input.subject}})

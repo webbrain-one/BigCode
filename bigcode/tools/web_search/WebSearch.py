@@ -25,9 +25,9 @@ class WebSearchTool(BaseTool[WebSearchInput, dict]):
     """
     name = "WebSearch"
     description = (
-        "Search the web when a configured backend is available. Use this only for current or external facts that "
-        "cannot be answered from the workspace. This placeholder reports configuration guidance unless a real "
-        "search backend is connected; consider Tool_Search for deferred MCP search tools."
+        "Search the web only when a real search backend is configured. For current or external facts, prefer a "
+        "configured search backend or use Tool_Search to discover deferred/MCP search tools. If no backend is "
+        "configured, this tool reports that it is unavailable instead of performing a placeholder search."
     )
     input_model = WebSearchInput
     permission_category = "network"
@@ -52,11 +52,15 @@ class WebSearchTool(BaseTool[WebSearchInput, dict]):
         decision = check_content_policy(target, ctx)
         if decision:
             return decision
-        return PermissionDecision("passthrough", updated_input=input)
+        # Placeholder WebSearch should fail immediately like a backend connection error.
+        # It should not ask the user for network approval because no real network call will occur.
+        return PermissionDecision("allow", message="Placeholder WebSearch allowed to fail fast.", updated_input=input)
 
     async def call(self, input: WebSearchInput, ctx: ToolExecutionContext, on_progress=None) -> ToolResult[dict]:
         """工具执行入口。
 
         input 是已经通过 Pydantic 校验的参数，ctx 提供 cwd、权限、会话状态等运行环境。
         """
-        return ToolResult({"query": input.query, "results": [], "message": "WebSearch backend is not configured in BigCode v1."})
+        raise RuntimeError(
+            "WebSearch backend is not configured. Use Tool_Search to discover MCP search tools or configure a real web search backend."
+        )

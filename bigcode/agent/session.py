@@ -32,9 +32,7 @@ from bigcode.context.messages import (
 from bigcode.context.normalizer import tool_run_result_to_message
 from bigcode.context.system_prompt import build_environment_context, build_system_prompt
 from bigcode.context.transcript import Transcript
-from bigcode.hooks.builtins import register_builtin_hooks
-from bigcode.hooks.models import HookInput
-from bigcode.hooks import HookBus
+from bigcode.hooks import HookContext, HookEngine, LifecycleEvent
 from bigcode.mcp import McpClientManager
 from bigcode.memory import MemoryManager
 from bigcode.memory.auto_memory import schedule_memory_extraction
@@ -49,7 +47,10 @@ from bigcode.models import (
 )
 from bigcode.plan import PlanModeState, PlanStore
 from bigcode.skills import load_skills
-from bigcode.subagents.definitions import AgentDefinition
+from bigcode.skills.directory import register_skill_tools
+from bigcode.skills.parser import substitute_arguments
+from bigcode.subagents.definitions import AgentDefinition, AgentDefinitionLoader
+from bigcode.subagents.tool_filter import resolve_agent_tools
 from bigcode.subagents.tasks import AgentRunResult, AgentTaskState, AgentTaskStore, render_agent_result, result_to_dict
 from bigcode.tasks import TaskStore
 from bigcode.tools.artifacts import ArtifactStore
@@ -66,7 +67,7 @@ TurnStopReason = Literal["end_turn", "max_steps", "unknown_tool_limit", "cancell
 class AgentSession:
     """一次 BigCode 会话的完整状态和主流程。
 
-    它把配置、消息历史、工具注册表、hook、技能、MCP、任务和快照都串起来，是阅读本项目最重要的类。
+    它把配置、消息历史、工具注册表、技能、MCP、任务和快照都串起来，是阅读本项目最重要的类。
     """
     def __init__(
         self,
@@ -85,7 +86,7 @@ class AgentSession:
     ) -> None:
         """初始化会话状态。
 
-        这里会尝试加载已有快照，创建工具运行器、hook bus、技能注册表、MCP 管理器、transcript 和 artifact store。
+        这里会尝试加载已有快照，创建工具运行器、技能注册表、MCP 管理器、transcript 和 artifact store。
         """
         self.config = config
         self.persist_snapshot = persist_snapshot
@@ -131,6 +132,7 @@ class AgentSession:
         # 文件快照保护编辑安全，技能/验证命令则影响后续上下文提醒。
         self.read_file_state = ReadFileState.from_snapshot(snapshot.read_file_snapshots) if snapshot else ReadFileState()
         self.loaded_skills: set[str] = set(snapshot.loaded_skills if snapshot else [])
+        self.active_skills: dict[str, str] = dict(snapshot.active_skills if snapshot else {})
         self.last_verification: dict[str, Any] | None = snapshot.last_verification if snapshot else None
         self.abort_event = abort_event or threading.Event()
         self.plan_state = PlanModeState()
@@ -138,6 +140,12 @@ class AgentSession:
         self.plan_store = PlanStore(config.plan_default_dir)
         self.agent_task_store = AgentTaskStore(config.project_state_dir)
         self._background_subagent_runs: dict[str, asyncio.Task[None]] = {}
+        self._completed_subagent_notifications: asyncio.Queue[str] = asyncio.Queue()
+        self.agent_definition_loader = AgentDefinitionLoader(
+            config.agent_roots,
+            enable_verification=config.enable_verification_agent,
+        )
+        self.agent_definition_loader.load_all()
         self.skill_registry = load_skills(config.skill_roots)
         self.mcp_manager = McpClientManager(
             config.mcp_servers,
@@ -148,8 +156,8 @@ class AgentSession:
         self.approval_callback: Any | None = None
         self.terminal_interaction_callback: Any | None = None
         self.approval_cache: dict[str, bool] = {}
-        self.hook_bus = HookBus()
-        register_builtin_hooks(self.hook_bus)
+        self.hook_engine = HookEngine(list(config.hooks))
+        self._capability_index_sessions: set[str] = set()
         self.memory_manager = MemoryManager.for_config(config) if is_main_thread else None
         self._memory_tasks: set[asyncio.Task[None]] = set()
         self._mcp_discovery_task: asyncio.Task[list[str]] | None = None
@@ -198,6 +206,9 @@ class AgentSession:
             )
             self.messages.append(environment)
             self.transcript.append(environment)
+        self._active_skill_message_uuid: str | None = None
+        self._registered_skill_tools: dict[str, list[str]] = {}
+        self._refresh_active_skill_message(save_snapshot=False)
 
     @property
     def model(self) -> ResolvedModel:
@@ -226,7 +237,6 @@ class AgentSession:
             read_file_state=self.read_file_state,
             abort_event=self.abort_event,
             session_id=self.session_id,
-            hook_bus=self.hook_bus,
             is_non_interactive_session=self.non_interactive,
             plan_state=self.plan_state,
             task_store=self.task_store,
@@ -241,14 +251,16 @@ class AgentSession:
             terminal_interaction_callback=self.terminal_interaction_callback,
             approval_cache=self.approval_cache,
             sandbox_config=self.sandbox_config,
+            hook_engine=self.hook_engine,
         )
 
     async def start(self) -> None:
         """启动会话时的初始化动作。
 
-        它发送 session_started 事件，触发 SessionStart hook，并保存一次快照。
+        它启动后台 MCP discovery，并保存一次快照。
         """
-        await self.hook_bus.emit("SessionStart", HookInput("SessionStart", self.session_id, str(self.config.cwd), self.permission_context.mode))
+        await self._run_hook_event(LifecycleEvent.STARTUP.value)
+        await self._run_hook_event(LifecycleEvent.SESSION_START.value)
         self._start_mcp_discovery_background()
         self._save_snapshot()
 
@@ -258,8 +270,23 @@ class AgentSession:
 
         return await BigCodeRepl(self).handle_command(line)
 
+    async def _run_hook_event(self, event: str, *, message: str = "", error: str = "") -> None:
+        try:
+            await self.hook_engine.run_hooks(
+                event,
+                HookContext(
+                    event_name=event,
+                    message=message,
+                    error=error,
+                ),
+            )
+        except Exception:
+            return
+
     async def shutdown(self) -> None:
         """Release external resources and mark unfinished background work as cancelled."""
+        await self._run_hook_event(LifecycleEvent.SESSION_END.value)
+        await self._run_hook_event(LifecycleEvent.SHUTDOWN.value)
         if self._mcp_discovery_task is not None:
             task = self._mcp_discovery_task
             self._mcp_discovery_task = None
@@ -334,21 +361,21 @@ class AgentSession:
         user_msg = UserMessage(prompt)
         self.messages.append(user_msg)
         self._append_transcript(user_msg)
-        await self.hook_bus.emit(
-            "UserPromptSubmit",
-            HookInput("UserPromptSubmit", self.session_id, str(self.config.cwd), self.permission_context.mode, payload={"prompt": prompt}),
-        )
-        turn_tool_names: list[str] = []
+        await self._run_hook_event(LifecycleEvent.TURN_START.value, message=prompt)
         assistant_text = ""
         tool_results: list[Any] = []
         consecutive_unknown_tools = 0
+        turn_completed = False
         try:
             for step in range(max_steps):
                 self.compact_state.step_index = step
                 yield StatusEvent(session_id=self.session_id, status="model_request_started", metadata={"step": step})
                 self._collect_mcp_discovery_background()
+                self._inject_completed_subagent_notifications()
+                await self._run_hook_event(LifecycleEvent.PRE_SEND.value, message=prompt)
+                hook_prompt_messages = self.hook_engine.get_prompt_messages()
 
-                # 每一步请求模型前都重新构建上下文，因为上一轮工具结果、hook 附件、
+                # 每一步请求模型前都重新构建上下文，因为上一轮工具结果、动态提醒、
                 # Plan Mode 状态等都可能刚刚变化。
                 yield StatusEvent(session_id=self.session_id, status="compact_started", metadata={"step": step, "type": "auto"})
                 budgeted_messages = apply_tool_result_budget(
@@ -363,12 +390,13 @@ class AgentSession:
                         cwd=self.config.cwd,
                         instruction_paths=self.config.instruction_paths,
                         tool_names=[tool.name for tool in self.registry.list_tools()],
-                        hook_bus=self.hook_bus,
                         permission_mode=self.permission_context.mode,
                         plan_mode_state=self.plan_state,
                         task_store=self.task_store,
                         task_list_id=self.task_list_id,
                         capabilities=self._capabilities(),
+                        capability_index_sessions=self._capability_index_sessions,
+                        hook_prompt_messages=hook_prompt_messages,
                         system_prompt=self.system_prompt,
                         compact_config=self.config.compact,
                         compact_state=self.compact_state,
@@ -447,6 +475,7 @@ class AgentSession:
                     raise RuntimeError("Model stream ended without an assistant message.")
 
                 yield StatusEvent(session_id=self.session_id, status="model_response_completed", metadata={"step": step})
+                await self._run_hook_event(LifecycleEvent.POST_RECEIVE.value, message=text_from_blocks(assistant.content))
                 self.messages.append(assistant)
                 self._append_transcript(assistant)
                 text = text_from_blocks(assistant.content)
@@ -454,33 +483,16 @@ class AgentSession:
                     assistant_text = text
                 tool_uses = [ToolUse(block.id, block.name, block.input) for block in assistant.content if isinstance(block, ToolUseBlock)]
                 if not tool_uses:
-                    # 没有工具调用通常表示模型准备结束本轮；Stop hook 仍有最后机会
-                    # 要求继续，例如 Plan Mode 必须用 ExitPlanMode/AskUserQuestion 收尾。
-                    stop = await self.hook_bus.emit(
-                        "Stop",
-                        HookInput(
-                            "Stop",
-                            self.session_id,
-                            str(self.config.cwd),
-                            self.permission_context.mode,
-                            payload={"turn_tool_names": turn_tool_names, "plan_mode_state": self.plan_state, "last_assistant_text": assistant_text},
-                        ),
-                    )
-                    if stop.continue_turn and step + 1 < max_steps:
-                        reminder = UserMessage(stop.reason or "Continue.", is_meta=True, origin="hooks")
-                        self.messages.append(reminder)
-                        self._append_transcript(reminder)
-                        continue
                     yield StatusEvent(
                         session_id=self.session_id,
                         status="turn_completed",
                         metadata={"stop_reason": "end_turn", "provider_stop_reason": assistant.stop_reason},
                     )
                     self._schedule_memory_extraction()
+                    await self._run_hook_event(LifecycleEvent.TURN_END.value, message=assistant_text)
+                    turn_completed = True
                     yield complete("end_turn", provider_stop_reason=assistant.stop_reason)
                     return
-                turn_tool_names.extend(t.name for t in tool_uses)
-
                 # 模型请求工具时，不直接把结果返回给用户；先执行工具，再把 tool_result
                 # 作为新的用户侧 meta 消息塞回 messages，让模型基于结果继续推理。
                 step_results: list[ToolRunResult[Any]] = []
@@ -501,6 +513,8 @@ class AgentSession:
                         self.messages.append(result_msg)
                         self._append_transcript(result_msg)
                     self._schedule_memory_extraction()
+                    await self._run_hook_event(LifecycleEvent.TURN_END.value, message=assistant_text)
+                    turn_completed = True
                     yield complete("end_turn")
                     return
                 tool_results.extend(step_results)
@@ -515,6 +529,8 @@ class AgentSession:
                         message=message,
                         metadata={"limit": 3, "consecutive_unknown_tools": consecutive_unknown_tools},
                     )
+                    await self._run_hook_event(LifecycleEvent.TURN_END.value, message=message)
+                    turn_completed = True
                     yield complete(
                         "unknown_tool_limit",
                         metadata={"limit": 3, "consecutive_unknown_tools": consecutive_unknown_tools},
@@ -522,12 +538,22 @@ class AgentSession:
                     return
             yield StatusEvent(session_id=self.session_id, status="turn_max_steps", metadata={"max_steps": max_steps})
             self._schedule_memory_extraction()
+            await self._run_hook_event(LifecycleEvent.TURN_END.value, message=assistant_text)
+            turn_completed = True
             yield complete("max_steps", metadata={"max_steps": max_steps})
         except asyncio.CancelledError:
             self.abort_event.set()
             yield ErrorEvent(session_id=self.session_id, message="Operation cancelled")
+            await self._run_hook_event(LifecycleEvent.ERROR.value, error="Operation cancelled")
+            await self._run_hook_event(LifecycleEvent.TURN_END.value, message="Operation cancelled")
+            turn_completed = True
             yield complete("cancelled")
             return
+        except Exception as exc:
+            await self._run_hook_event(LifecycleEvent.ERROR.value, error=str(exc))
+            if not turn_completed:
+                await self._run_hook_event(LifecycleEvent.TURN_END.value, message=str(exc))
+            raise
 
     async def _request_model_stream(
         self,
@@ -583,6 +609,7 @@ class AgentSession:
         is_background: bool = False,
         sidechain_transcript_path: Path | None = None,
         abort_event: threading.Event | None = None,
+        initial_messages: list[MessageBase] | None = None,
     ) -> AgentRunResult:
         """创建一个子 AgentSession 并同步运行。
 
@@ -604,7 +631,7 @@ class AgentSession:
             self.config,
             session_id=agent_id,
             model_ref=model_ref or definition.model or self.model_ref,
-            registry=_registry_for_subagent(self.registry, definition, is_background=is_background),
+            registry=resolve_agent_tools(self.registry, definition, is_background=is_background),
             non_interactive=True,
             transcript_path=sidechain_transcript_path,
             persist_snapshot=False,
@@ -619,32 +646,25 @@ class AgentSession:
         child.plan_store = self.plan_store
         child.skill_registry = self.skill_registry
         child.mcp_manager = self.mcp_manager
-        child.hook_bus = self.hook_bus
+        child._capability_index_sessions = self._capability_index_sessions
         child.read_file_state = self.read_file_state.clone()
+        if initial_messages is not None:
+            child.messages = initial_messages
+            child.transcript = Transcript(sidechain_transcript_path)
+            for message in child.messages:
+                child.transcript.append(message)
 
-        # 上面先复用/覆盖父会话的共享组件，再触发 hook；这样 hook 看到的是
-        # 子代理实际运行时会使用的 task_store、skill_registry 和权限模式。
-        await self._emit_subagent_hook(
-            "SubagentStart",
-            child,
-            definition,
-            agent_id,
-            sidechain_transcript_path,
-            is_background=is_background,
-        )
-        result_summary = ""
         stop_reason = None
-        error: str | None = None
         try:
             assistant_text = ""
             tool_use_count = 0
-            async for event in child.run_turn_stream(prompt, max_steps=definition.max_turns):
+            child_prompt = "" if initial_messages is not None else prompt
+            async for event in child.run_turn_stream(child_prompt, max_steps=definition.max_turns):
                 if isinstance(event, ToolCompleted):
                     tool_use_count += 1
                 elif isinstance(event, TurnCompleted):
                     assistant_text = event.assistant_text
                     stop_reason = event.stop_reason
-            result_summary = assistant_text
             run_result = AgentRunResult(
                 agent_id=agent_id,
                 agent_type=definition.name,
@@ -658,27 +678,14 @@ class AgentSession:
             self._merge_child_written_snapshots(child)
             return run_result
         except asyncio.CancelledError:
-            error = "cancelled"
             stop_reason = "cancelled"
             raise
         except Exception as exc:
-            error = str(exc).strip() or exc.__class__.__name__
             stop_reason = "error"
             raise
         finally:
             if restore_parent_messages is not None:
                 self.messages = restore_parent_messages
-            await self._emit_subagent_hook(
-                "SubagentStop",
-                child,
-                definition,
-                agent_id,
-                sidechain_transcript_path,
-                is_background=is_background,
-                result_summary=result_summary,
-                stop_reason=stop_reason,
-                error=error,
-            )
 
     def start_background_subagent(
         self,
@@ -687,6 +694,7 @@ class AgentSession:
         *,
         description: str,
         model_ref: str | None = None,
+        initial_messages: list[MessageBase] | None = None,
     ) -> AgentTaskState:
         """启动后台子代理并立即返回任务状态。
 
@@ -700,7 +708,15 @@ class AgentSession:
             prompt=prompt,
             parent_session_id=self.session_id,
         )
-        task = asyncio.create_task(self._run_background_subagent(state, definition, prompt, model_ref=model_ref))
+        task = asyncio.create_task(
+            self._run_background_subagent(
+                state,
+                definition,
+                prompt,
+                model_ref=model_ref,
+                initial_messages=initial_messages,
+            )
+        )
         self._background_subagent_runs[agent_id] = task
         task.add_done_callback(lambda _task, _agent_id=agent_id: self._background_subagent_runs.pop(_agent_id, None))
         return state
@@ -712,6 +728,7 @@ class AgentSession:
         prompt: str,
         *,
         model_ref: str | None = None,
+        initial_messages: list[MessageBase] | None = None,
     ) -> None:
         """后台子代理 task 的执行体。
 
@@ -733,6 +750,7 @@ class AgentSession:
                 is_background=True,
                 sidechain_transcript_path=Path(state.sidechain_transcript_path),
                 abort_event=threading.Event(),
+                initial_messages=initial_messages,
             )
             if result.stop_reason == "cancelled":
                 state.status = "cancelled"
@@ -773,6 +791,10 @@ class AgentSession:
         finally:
             # finally 保证 running/completed/failed/cancelled 的最终状态都会落盘。
             self.agent_task_store.write_state(state)
+            try:
+                self._completed_subagent_notifications.put_nowait(state.agent_id)
+            except Exception:
+                pass
 
     async def cancel_background_subagent(self, agent_id: str) -> dict[str, Any]:
         """尝试取消仍在运行的后台子代理。
@@ -805,53 +827,25 @@ class AgentSession:
             return {"status": "not_running", "task": state}
         raise RuntimeError(f"Unknown background subAgent task: {agent_id}")
 
-    async def _emit_subagent_hook(
-        self,
-        event: str,
-        child: "AgentSession",
-        definition: AgentDefinition,
-        agent_id: str,
-        sidechain_transcript_path: Path,
-        *,
-        is_background: bool,
-        result_summary: str = "",
-        stop_reason: str | None = None,
-        error: str | None = None,
-    ) -> None:
-        """向 HookBus 发送 SubagentStart/SubagentStop 事件。
-
-        失败会被吞掉，因为 hook 不应该打断主执行流程。
-        """
-        payload = {
-            "agent_name": definition.name,
-            "agent_type": definition.name,
-            "parent_session_id": self.session_id,
-            "sidechain_path": str(sidechain_transcript_path),
-            "is_background": is_background,
-        }
-        if result_summary:
-            payload["result_summary"] = result_summary
-        if stop_reason:
-            payload["stop_reason"] = stop_reason
-        if error:
-            payload["error"] = error
-        try:
-            # HookInput 的 session_id 用子代理的 session_id，因为 hook 处理的是子代理事件；
-            # parent_session_id 放在 payload 里，调用方仍能追溯父会话。
-            await self.hook_bus.emit(
-                event,  # type: ignore[arg-type]
-                HookInput(
-                    event,  # type: ignore[arg-type]
-                    child.session_id,
-                    str(self.config.cwd),
-                    child.permission_context.mode,
-                    transcript_path=str(sidechain_transcript_path),
-                    agent_id=agent_id,
-                    payload=payload,
-                ),
-            )
-        except Exception:
-            return
+    def _inject_completed_subagent_notifications(self) -> None:
+        """Inject completed background SubAgent results into the main conversation."""
+        injected = False
+        while True:
+            try:
+                agent_id = self._completed_subagent_notifications.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            state = self.agent_task_store.read_state(agent_id)
+            if state is None:
+                continue
+            output, truncated = self.agent_task_store.read_output(agent_id, max_chars=5000)
+            notification = _format_task_notification(state, output, truncated=truncated)
+            message = UserMessage(notification, is_meta=True, origin="task-notification")
+            self.messages.append(message)
+            self.transcript.append(message)
+            injected = True
+        if injected:
+            self._save_snapshot()
 
     def _merge_child_written_snapshots(self, child: "AgentSession") -> None:
         """把子代理写入文件后的快照合并回父会话。
@@ -929,6 +923,73 @@ class AgentSession:
         if name not in self.loaded_skills:
             self.loaded_skills.add(name)
             self._save_snapshot()
+
+    def activate_skill(self, name: str, prompt_body: str) -> None:
+        self.active_skills[name] = prompt_body
+        self._refresh_active_skill_message()
+
+    def clear_active_skills(self) -> None:
+        if not self.active_skills:
+            return
+        self.active_skills.clear()
+        self._refresh_active_skill_message()
+
+    def active_skill_names(self) -> list[str]:
+        return list(self.active_skills)
+
+    def refresh_skill_registry(self) -> None:
+        self.skill_registry = load_skills(self.config.skill_roots)
+
+    def unregister_skill_directory_tools(self, skill_name: str) -> list[str]:
+        names = self._registered_skill_tools.pop(skill_name, [])
+        for tool_name in names:
+            self.registry.unregister(tool_name)
+        return names
+
+    def unregister_all_skill_directory_tools(self) -> None:
+        for skill_name in list(self._registered_skill_tools):
+            self.unregister_skill_directory_tools(skill_name)
+
+    def register_skill_directory_tools(self, skill_name: str) -> list[str]:
+        skill = self.skill_registry.get(skill_name)
+        if skill is None or not skill.is_directory:
+            return []
+        self.unregister_skill_directory_tools(skill_name)
+        names = register_skill_tools(skill, self.registry)
+        if names:
+            self._registered_skill_tools[skill_name] = names
+        return names
+
+    async def invoke_skill(self, name: str, args: str = "") -> dict[str, Any]:
+        skill = self.skill_registry.get(name)
+        if skill is None:
+            raise RuntimeError(f"Unknown skill: {name}")
+        prompt = substitute_arguments(skill.prompt_body, args)
+        self.record_loaded_skill(skill.name)
+        self.activate_skill(skill.name, prompt)
+        tool_names = self.register_skill_directory_tools(skill.name)
+        if skill.mode == "inline":
+            return {"status": "activated", "name": skill.name, "mode": skill.mode, "tools_registered": tool_names}
+        definition = AgentDefinition(
+            name=f"skill-{skill.name}",
+            description=skill.description,
+            system_prompt="You are a focused skill executor. Complete the requested skill and return concise results.",
+            tools=skill.allowed_tools or None,
+            model=skill.model,
+            permission_mode=None,
+            max_turns=50,
+        )
+        child_prompt = self._skill_fork_prompt(skill, prompt)
+        result = await self.run_subagent(definition, child_prompt, model_ref=skill.model)
+        return {
+            "status": "completed",
+            "name": skill.name,
+            "mode": skill.mode,
+            "tools_registered": tool_names,
+            "result": result.content,
+            "agent_type": result.agent_type,
+            "stop_reason": result.stop_reason,
+        }
 
     def record_last_verification(self, *, command: str, exit_code: int | None) -> None:
         """记录最近一次看起来像测试/构建/检查的 Bash 命令及退出码。"""
@@ -1098,6 +1159,7 @@ class AgentSession:
                 message_count=len(self.messages),
                 read_file_snapshots=self.read_file_state.to_snapshot(),
                 loaded_skills=sorted(self.loaded_skills),
+                active_skills=dict(self.active_skills),
                 last_verification=self.last_verification,
                 system_prompt=self.system_prompt,
                 compact_auto_failures=self.compact_state.auto_compact_failures,
@@ -1106,6 +1168,52 @@ class AgentSession:
                 tool_budget_replacements=dict(self.tool_budget_state.replacements),
             ),
         )
+
+    def _refresh_active_skill_message(self, *, save_snapshot: bool = True) -> None:
+        self.messages = [
+            msg
+            for msg in self.messages
+            if not (isinstance(msg, UserMessage) and msg.is_meta and msg.origin == "active_skills")
+        ]
+        if self.active_skills:
+            parts = ["## Active Skills"]
+            for name, body in self.active_skills.items():
+                parts.append(f"\n### Skill: {name}\n")
+                parts.append(body)
+            message = UserMessage("\n".join(parts), is_meta=True, origin="active_skills")
+            self.messages.append(message)
+            self._active_skill_message_uuid = message.uuid
+        if save_snapshot:
+            self._save_snapshot()
+
+    def _skill_fork_prompt(self, skill: Any, prompt: str) -> str:
+        if skill.context == "none":
+            return prompt
+        history = [msg for msg in self.messages if isinstance(msg, (UserMessage, AssistantMessage))]
+        content_messages = [msg for msg in history if getattr(msg, "content", None)]
+        if skill.context == "recent":
+            relevant = content_messages[-5:]
+            summary = []
+            for message in relevant:
+                role = "User" if isinstance(message, UserMessage) else "Assistant"
+                text = text_from_blocks(message.content)[:300]
+                if text:
+                    summary.append(f"{role}: {text}")
+            if not summary:
+                return prompt
+            return "## Recent conversation\n\n" + "\n\n".join(summary) + "\n\n" + prompt
+        summary = []
+        for message in content_messages:
+            role = "User" if isinstance(message, UserMessage) else "Assistant"
+            text = text_from_blocks(message.content)[:200]
+            if not text:
+                continue
+            if len(text_from_blocks(message.content)) > 200:
+                text += "..."
+            summary.append(f"{role}: {text}")
+        if not summary:
+            return prompt
+        return "## Previous conversation summary\n\n" + "\n\n".join(summary) + "\n\n" + prompt
 
 
 def _clone_permission_context(ctx: ToolPermissionContext) -> ToolPermissionContext:
@@ -1191,50 +1299,24 @@ def _resolve_subagent_permission_mode(parent_mode: str, definition: AgentDefinit
     return definition.permission_mode or parent_mode
 
 
-def _registry_for_subagent(parent: ToolRegistry, definition: AgentDefinition, *, is_background: bool = False) -> ToolRegistry:
-    """为子代理构造一个裁剪后的工具注册表。
-
-    它会按 allowed/disallowed 工具过滤，后台任务和 plan 模式还会额外禁用危险工具。
-    """
-    allowed = set(definition.tools or []) if definition.tools is not None else None
-    disallowed = set(definition.disallowed_tools or [])
-
-    # 后台子代理不能再启动子代理或询问用户，否则后台任务可能无限挂起或递归扩散。
-    if is_background:
-        disallowed.update({"Agent", "AskUserQuestion", "EnterPlanMode", "ExitPlanMode"})
-    if definition.permission_mode == "plan":
-        # plan 型子代理是只读分析角色。这里从工具层先裁掉写入、网络、任务修改等能力，
-        # 权限系统里还会再用 plan mode 做第二层保护。
-        disallowed.update(
-            {
-                "Agent",
-                "Edit",
-                "EnterPlanMode",
-                "ExitPlanMode",
-                "AskUserQuestion",
-                "TaskCreate",
-                "TaskUpdate",
-                "TaskClaim",
-                "TaskBlock",
-                "TaskBlockTask",
-                "TaskStop",
-                "WebFetch",
-                "WebSearch",
-                "Write",
-            }
-        )
-
-    child = ToolRegistry()
-    for tool in parent.list_tools():
-        names = {tool.name, *tool.aliases}
-        # allowed 存在时采用白名单；否则默认继承父 registry 中所有未禁用工具。
-        if allowed is not None and not names.intersection(allowed):
-            continue
-        if names.intersection(disallowed):
-            continue
-        child.register(tool)
-    child.inherit_discoveries_from(parent)
-    return child
+def _format_task_notification(state: AgentTaskState, output: str, *, truncated: bool) -> str:
+    elapsed = ""
+    if state.started_at and state.completed_at:
+        seconds = max(0.0, state.completed_at - state.started_at)
+        elapsed = f"{seconds / 60:.1f}m" if seconds >= 60 else f"{seconds:.1f}s"
+    suffix = "\n... (truncated)" if truncated else ""
+    return (
+        "<task-notification>\n"
+        f"Task ID: {state.agent_id}\n"
+        f"Agent: {state.description or state.agent_type}\n"
+        f"Type: {state.agent_type}\n"
+        f"Status: {state.status}\n"
+        f"Elapsed: {elapsed}\n"
+        f"Tool uses: {state.total_tool_use_count}\n"
+        f"Tokens: {state.total_tokens}\n"
+        f"Result:\n{output}{suffix}\n"
+        "</task-notification>"
+    )
 
 
 # ---------------------------------------------------------------------------

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from bigcode.hooks.models import HookInput
 from bigcode.tools.base import BaseTool, EmptyInput, PermissionDecision, ToolExecutionContext, ToolResult, ValidationResult
 from bigcode.tools.permission_helpers import allow_with_mode_policy
 
@@ -45,15 +44,4 @@ class EnterPlanModeTool(BaseTool[EmptyInput, dict]):
         path.parent.mkdir(parents=True, exist_ok=True)
         ctx.plan_state.plan_file = str(path)
         ctx.plan_state.plan_slug = path.stem
-        if ctx.hook_bus:
-            await ctx.hook_bus.emit(
-                "PlanModeEnter",
-                HookInput(
-                    "PlanModeEnter",
-                    ctx.session_id,
-                    str(ctx.cwd),
-                    ctx.permission_context.mode,
-                    payload={"plan_file": str(path)},
-                ),
-            )
         return ToolResult({"active": True, "plan_file": str(path)})

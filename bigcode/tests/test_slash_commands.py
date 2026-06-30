@@ -4,6 +4,7 @@ import asyncio
 import tempfile
 import unittest
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -37,6 +38,9 @@ class FakeSkillRegistry:
                 description="Review code",
                 source="skill",
                 skill_md=Path("/tmp/review/SKILL.md"),
+                mode="inline",
+                context="full",
+                allowed_tools=[],
                 resources=["notes.md"],
                 plugin_name=None,
             )
@@ -76,7 +80,9 @@ class FakeSession:
         self.config = SimpleNamespace(cwd=root, project_state_dir=root / ".bigcode", compact=CompactConfig())
         self.messages: list[object] = []
         self.loaded_skills: set[str] = set()
+        self._active_skills: dict[str, str] = {}
         self.last_verification = None
+        self.abort_event = Event()
         self.agent_task_store = SimpleNamespace(status_counts=lambda: {"queued": 0, "running": 0, "completed": 0, "failed": 0, "cancelled": 0})
         self.registry = SimpleNamespace()
         self.mcp_manager = FakeMcpManager()
@@ -87,12 +93,34 @@ class FakeSession:
         self.plan_state = SimpleNamespace(active=False)
         self.memory_manager = SimpleNamespace(load_index_for_prompt=lambda: "## User Memories\n- prefers tests")
         self.saved = False
+        self.turns: list[str] = []
 
     def model_protocol_label(self) -> str:
         return "openai"
 
     def _save_snapshot(self) -> None:
         self.saved = True
+
+    def active_skill_names(self) -> list[str]:
+        return list(self._active_skills)
+
+    def clear_active_skills(self) -> None:
+        self._active_skills.clear()
+
+    def refresh_skill_registry(self) -> None:
+        return None
+
+    def unregister_all_skill_directory_tools(self) -> None:
+        return None
+
+    async def invoke_skill(self, name: str, args: str = "") -> dict[str, object]:
+        self._active_skills[name] = f"skill prompt {args}".strip()
+        return {"mode": "inline", "tools_registered": []}
+
+    async def run_turn_stream(self, prompt: str):
+        self.turns.append(prompt)
+        if False:
+            yield None
 
 
 class SlashCommandTests(unittest.TestCase):
@@ -133,6 +161,9 @@ class SlashCommandTests(unittest.TestCase):
 
             self.assertFalse(asyncio.run(repl.handle_command("/status")))
             self.assertFalse(asyncio.run(repl.handle_command("/skill info review")))
+            self.assertFalse(asyncio.run(repl.handle_command("/review investigate this")))
+            self.assertFalse(asyncio.run(repl.handle_command("/skill active")))
+            self.assertFalse(asyncio.run(repl.handle_command("/skill clear")))
             self.assertFalse(asyncio.run(repl.handle_command("/mcp discover")))
             self.assertFalse(asyncio.run(repl.handle_command("/permission acceptEdits")))
             self.assertFalse(asyncio.run(repl.handle_command("/memory")))
@@ -142,6 +173,7 @@ class SlashCommandTests(unittest.TestCase):
         self.assertEqual(ui.tables[2]["discovered capabilities"], 1)
         self.assertEqual(session.permission_context.mode, "acceptEdits")
         self.assertTrue(session.saved)
+        self.assertEqual(session.turns, ["investigate this"])
         self.assertIn("prefers tests", ui.text())
 
     def test_doctor_args_are_preserved(self) -> None:

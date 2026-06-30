@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from threading import Event
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from bigcode.agent.session import AgentSession
 from bigcode.config import load_runtime_config
@@ -53,6 +53,32 @@ class ResilienceTests(unittest.TestCase):
         self.assertEqual(getattr(transport, "command"), "python")
         self.assertEqual(getattr(transport, "args"), ["server.py"])
         self.assertEqual(getattr(transport, "log_file").name, "bing_search.log")
+
+    def test_stdio_mcp_client_config_creates_missing_log_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            log_dir = Path(td) / "state" / "mcp-logs"
+            server = McpServerConfig("bing-search", {"transport": "stdio", "command": "python"})
+            transport = _client_config(server, log_dir=log_dir)
+
+            self.assertTrue(log_dir.is_dir())
+            self.assertEqual(getattr(transport, "log_file"), log_dir / "bing-search.log")
+
+    def test_mcp_client_connect_error_names_server(self) -> None:
+        manager = McpClientManager({"bing-search": McpServerConfig("bing-search", {"transport": "stdio", "command": "missing"})})
+        manager._fastmcp_available = True
+
+        class FailingClient:
+            def __init__(self, config: object) -> None:
+                pass
+
+            async def __aenter__(self) -> object:
+                raise FileNotFoundError("missing log or command")
+
+        with patch.dict("sys.modules", {"fastmcp": MagicMock(Client=FailingClient)}), patch(
+            "bigcode.mcp.client._client_config", return_value=object()
+        ):
+            with self.assertRaisesRegex(RuntimeError, "MCP server 'bing-search' failed to connect: missing log or command"):
+                asyncio.run(manager._client_for("bing-search"))
 
     def test_session_start_schedules_mcp_discovery_without_awaiting(self) -> None:
         with tempfile.TemporaryDirectory() as td:

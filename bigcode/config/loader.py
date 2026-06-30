@@ -9,6 +9,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from bigcode.hooks import HookConfigError, load_hooks
+from bigcode.defaults import ensure_default_resources
 from bigcode.sandbox.models import (
     FilesystemSandboxConfig,
     NetworkSandboxConfig,
@@ -50,6 +52,7 @@ def load_runtime_config(
     cwd_path = Path(cwd).resolve(strict=True)
     repo_root = find_repo_root(cwd_path)
     home = Path(env.get("BIGCODE_HOME", str(Path.home() / ".bigcode"))).expanduser()
+    ensure_default_resources(home)
     project_state_dir = home / "projects" / project_id_for_path(repo_root)
 
     # 配置是分层加载的：用户级 home 最先读，项目级和当前目录级后读。
@@ -64,6 +67,9 @@ def load_runtime_config(
     errors: list[str] = []
 
     settings = _load_layered_json(roots, "settings.json", errors)
+    settings_local = _load_layered_json(roots, "settings.local.json", errors)
+    if settings_local:
+        settings = deep_merge(settings, settings_local)
     models_json = _load_layered_json(roots, "models.json", errors)
     mcp_json = _load_layered_json(roots, "mcp.json", errors)
     cli_overrides = cli_overrides or {}
@@ -75,6 +81,7 @@ def load_runtime_config(
     # 解析阶段不直接抛出大多数配置错误，而是收集到 errors。
     # 这样 /doctor 和启动提示可以一次性展示多个问题。
     permission_context = _parse_permissions(settings.get("permissions") or {}, errors)
+    hooks = _parse_hooks(_load_layered_hooks(roots, errors), errors)
     workspace_roots = _resolve_workspace_roots(cwd_path, settings.get("workspace_roots") or [], errors)
     compact_config = _parse_compact_config(settings.get("compact") or {}, errors)
 
@@ -125,6 +132,11 @@ def load_runtime_config(
     task_default = env.get("BIGCODE_TASK_LIST_ID") or settings.get("tasks", {}).get("default_task_list_id")
 
     sandbox_config = _parse_sandbox_settings(settings.get("sandbox") or {}, errors)
+    subagent_settings = settings.get("subagents") or {}
+    if not isinstance(subagent_settings, dict):
+        errors.append("subagents settings must be an object; using defaults")
+        subagent_settings = {}
+    enable_verification_agent = bool(subagent_settings.get("enable_verification_agent", False))
 
     return RuntimeConfig(
         cwd=cwd_path,
@@ -136,11 +148,13 @@ def load_runtime_config(
         models=models,
         workspace_roots=workspace_roots,
         permission_context=permission_context,
+        hooks=hooks,
         mcp_servers=mcp_servers,
         mcp_enabled=mcp_enabled,
         skill_roots=skill_roots,
         agent_roots=agent_roots,
         instruction_paths=instruction_paths,
+        enable_verification_agent=enable_verification_agent,
         plan_default_dir=plan_dir,
         compact=compact_config,
         sandbox_config=sandbox_config,
@@ -159,6 +173,35 @@ def _load_layered_json(roots: list[Path], filename: str, errors: list[str]) -> d
         if data:
             merged = deep_merge(merged, data)
     return merged
+
+
+def _load_layered_hooks(roots: list[Path], errors: list[str]) -> list[dict[str, Any]]:
+    """Read hooks from settings files with append semantics instead of deep-merge override semantics."""
+    hooks: list[dict[str, Any]] = []
+    for root in roots:
+        for filename in ("settings.json", "settings.local.json"):
+            data, error = read_json_file(root / filename)
+            if error:
+                errors.append(error)
+                continue
+            if not data or "hooks" not in data:
+                continue
+            raw_hooks = data.get("hooks")
+            if raw_hooks is None:
+                continue
+            if not isinstance(raw_hooks, list):
+                errors.append(f"{root / filename}: hooks must be a list")
+                continue
+            hooks.extend(raw_hooks)
+    return hooks
+
+
+def _parse_hooks(raw_hooks: list[dict[str, Any]], errors: list[str]) -> list[Any]:
+    try:
+        return load_hooks(raw_hooks)
+    except HookConfigError as exc:
+        errors.append(f"hooks: {exc}")
+        return []
 
 
 def _dedupe_existing(paths: list[Path]) -> list[Path]:

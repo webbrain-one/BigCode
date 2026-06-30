@@ -1,9 +1,20 @@
-"""hooks 子包的对外导出。
+"""Lifecycle hook system."""
+from __future__ import annotations
 
-学习思路：HookBus 负责事件分发，HookInput/HookOutput/HookAggregate 是 hook 之间传递的数据结构。
-"""
+from .engine import HookEngine, HookNotification
+from .events import LifecycleEvent
+from .loader import HookConfigError, load_hooks
+from .models import Action, ActionResult, Hook, HookContext, ToolRejectedError
 
-from .bus import HookBus
-from .models import HookAggregate, HookInput, HookOutput
-
-__all__ = ["HookAggregate", "HookBus", "HookInput", "HookOutput"]
+__all__ = [
+    "Action",
+    "ActionResult",
+    "Hook",
+    "HookConfigError",
+    "HookContext",
+    "HookEngine",
+    "HookNotification",
+    "LifecycleEvent",
+    "ToolRejectedError",
+    "load_hooks",
+]

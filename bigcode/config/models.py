@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
+    from bigcode.hooks import Hook
     from bigcode.sandbox.models import SandboxConfig
 
 
@@ -135,7 +136,9 @@ class RuntimeConfig:
     agent_roots: list[Path]
     instruction_paths: list[Path]
     plan_default_dir: Path
+    enable_verification_agent: bool = False
     compact: CompactConfig = field(default_factory=CompactConfig)
     sandbox_config: "SandboxConfig | None" = None
     task_default_list_id: str | None = None
+    hooks: list["Hook"] = field(default_factory=list)
     config_errors: list[str] = field(default_factory=list)

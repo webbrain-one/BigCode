@@ -1,7 +1,4 @@
-"""技能系统的数据模型。
-
-学习思路：SkillDefinition 描述一个可加载技能，SkillLoadReport 记录扫描过程中的成功、禁用或失败。
-"""
+"""技能系统的数据模型。"""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -11,14 +8,17 @@ from typing import Literal
 
 @dataclass(frozen=True)
 class SkillDefinition:
-    """一个已注册技能的定义。
-
-    root 指技能目录，skill_md 指说明文件，resources 列出可额外读取的资源。
-    """
+    """一个已注册技能的定义。"""
     name: str
     root: Path
     skill_md: Path
-    description: str = ""
+    description: str
+    prompt_body: str
+    allowed_tools: list[str] = field(default_factory=list)
+    mode: Literal["inline", "fork"] = "inline"
+    context: Literal["full", "recent", "none"] = "full"
+    model: str | None = None
+    is_directory: bool = True
     resources: list[str] = field(default_factory=list)
     source: str = "skill"
     plugin_name: str | None = None

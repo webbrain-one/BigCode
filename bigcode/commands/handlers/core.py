@@ -163,6 +163,29 @@ async def handle_skill(ctx: CommandContext) -> bool:
         counts = registry.status_counts()
         ctx.ui.print(f"enabled {counts['enabled']}, disabled {counts['disabled']}, failed {counts['failed']}")
         return False
+    if parts[0] == "active":
+        names = ctx.session.active_skill_names() if hasattr(ctx.session, "active_skill_names") else []
+        if not names:
+            ctx.ui.print("No active skills.")
+            return False
+        for name in names:
+            ctx.ui.print(name)
+        return False
+    if parts[0] == "clear":
+        if hasattr(ctx.session, "clear_active_skills"):
+            ctx.session.clear_active_skills()
+        ctx.ui.print("Cleared active skills.")
+        return False
+    if parts[0] == "reload":
+        if hasattr(ctx.session, "unregister_all_skill_directory_tools"):
+            ctx.session.unregister_all_skill_directory_tools()
+        if hasattr(ctx.session, "refresh_skill_registry"):
+            ctx.session.refresh_skill_registry()
+        if ctx.repl is not None and hasattr(ctx.repl, "refresh_skill_commands"):
+            ctx.repl.refresh_skill_commands()
+        count = len(ctx.session.skill_registry.list())
+        ctx.ui.print(f"Reloaded {count} skill(s).")
+        return False
     if parts[0] == "info" and len(parts) >= 2:
         skill = registry.get(parts[1])
         if skill is None:
@@ -174,12 +197,15 @@ async def handle_skill(ctx: CommandContext) -> bool:
             "source": skill.source,
             "path": skill.skill_md,
             "resources": len(skill.resources),
+            "mode": skill.mode,
+            "context": skill.context,
+            "allowed tools": ", ".join(skill.allowed_tools) if skill.allowed_tools else "(all)",
         }
         if skill.plugin_name:
             rows["plugin"] = skill.plugin_name
         ctx.ui.status_table(rows)
         return False
-    ctx.ui.print("Usage: /skill [list|info <name>]")
+    ctx.ui.print("Usage: /skill [list|info <name>|reload|active|clear]")
     return False
 
 
@@ -338,11 +364,37 @@ MCP_COMMAND = Command(
 SKILL_COMMAND = Command(
     name="skill",
     aliases=["skills"],
-    description="List skills or show skill details",
-    usage="/skill [list|info <name>]",
+    description="List, inspect, reload, or clear skills",
+    usage="/skill [list|info <name>|reload|active|clear]",
     type=CommandType.LOCAL,
     handler=handle_skill,
 )
+
+
+def build_skill_command(skill_name: str, skill_desc: str) -> Command:
+    async def handle(ctx: CommandContext) -> bool:
+        result = await ctx.session.invoke_skill(skill_name, ctx.args)
+        mode = result.get("mode")
+        if mode == "fork" and result.get("result"):
+            ctx.ui.print(str(result["result"]))
+            return False
+        if ctx.args.strip() and ctx.repl is not None:
+            await ctx.repl.run_turn(ctx.args, allow_escape_cancel=True)
+            return False
+        tools_registered = result.get("tools_registered") or []
+        if tools_registered:
+            ctx.ui.print(f"skill({skill_name}) activated; registered tools: {', '.join(tools_registered)}")
+        else:
+            ctx.ui.print(f"skill({skill_name}) activated")
+        return False
+
+    return Command(
+        name=skill_name,
+        description=f"{skill_desc} [skill]",
+        usage=f"/{skill_name} [args]",
+        type=CommandType.LOCAL_UI,
+        handler=handle,
+    )
 
 PERMISSION_COMMAND = Command(
     name="permission",

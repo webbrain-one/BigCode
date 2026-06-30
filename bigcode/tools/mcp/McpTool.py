@@ -1,4 +1,4 @@
-"""动态 MCP tool 包装器。"""
+"""MCP overview tool and dynamic MCP tool wrappers."""
 from __future__ import annotations
 
 import re
@@ -12,15 +12,77 @@ from bigcode.tools.registry import ToolRegistry, ToolRoute
 
 
 class McpToolInput(BaseModel):
+    """Input for the user-visible MCP overview tool."""
+
+    refresh: bool = False
+
+
+class McpTool(BaseTool[McpToolInput, dict]):
+    """List configured MCP servers without exposing or invoking server tools."""
+
+    name = "McpTool"
+    description = (
+        "List configured MCP servers and what each server is generally for. This tool is only an overview. "
+        "To call a concrete MCP server tool, first use Tool_Search to discover and load that tool."
+    )
+    input_model = McpToolInput
+    permission_category = "read"
+    state_effect = "none"
+
+    def is_enabled(self, ctx: ToolExecutionContext) -> bool:
+        return ctx.mcp_manager is not None
+
+    def is_concurrency_safe(self, input: McpToolInput, ctx: ToolExecutionContext) -> bool:
+        return True
+
+    def is_read_only(self, input: McpToolInput, ctx: ToolExecutionContext) -> bool:
+        return True
+
+    async def validate_input(self, input: McpToolInput, ctx: ToolExecutionContext) -> ValidationResult:
+        if ctx.mcp_manager is None:
+            return ValidationResult(False, "MCP manager is not configured.")
+        return ValidationResult(True)
+
+    async def check_permissions(self, input: McpToolInput, ctx: ToolExecutionContext) -> PermissionDecision:
+        return PermissionDecision("passthrough", updated_input=input)
+
+    async def call(self, input: McpToolInput, ctx: ToolExecutionContext, on_progress=None) -> ToolResult[dict]:
+        if ctx.mcp_manager is None:
+            raise RuntimeError("MCP manager is not configured.")
+        manager = ctx.mcp_manager
+        summaries = dict(manager.server_summaries())
+        servers = []
+        for name, server in sorted(manager.servers.items()):
+            description = server.description or summaries.get(name) or "No description configured."
+            servers.append(
+                {
+                    "name": name,
+                    "enabled": server.enabled,
+                    "description": description,
+                    "transport": server.config.get("transport") or "unknown",
+                    "connected": name in getattr(manager, "_clients", {}),
+                }
+            )
+        return ToolResult(
+            {
+                "enabled": manager.enabled,
+                "fastmcp_available": manager.fastmcp_available,
+                "servers": servers,
+                "note": "Use Tool_Search to discover and load concrete MCP server tools before calling them.",
+            }
+        )
+
+
+class DynamicMcpToolInput(BaseModel):
     """MCP tools 自带 JSON Schema；本地 Pydantic 只负责接收任意对象。"""
 
     model_config = ConfigDict(extra="allow")
 
 
-class McpTool(BaseTool[McpToolInput, dict]):
+class DynamicMcpTool(BaseTool[DynamicMcpToolInput, dict]):
     """把 MCP server 暴露的单个 tool 包成 BigCode BaseTool。"""
 
-    input_model = McpToolInput
+    input_model = DynamicMcpToolInput
     permission_category = "mcp"
     state_effect = "external"
     max_result_chars = 100_000
@@ -47,18 +109,18 @@ class McpTool(BaseTool[McpToolInput, dict]):
     def is_enabled(self, ctx: ToolExecutionContext) -> bool:
         return ctx.mcp_manager is not None
 
-    async def validate_input(self, input: McpToolInput, ctx: ToolExecutionContext) -> ValidationResult:
+    async def validate_input(self, input: DynamicMcpToolInput, ctx: ToolExecutionContext) -> ValidationResult:
         if ctx.mcp_manager is None:
             return ValidationResult(False, "MCP manager is not configured.")
         return ValidationResult(True)
 
-    async def check_permissions(self, input: McpToolInput, ctx: ToolExecutionContext) -> PermissionDecision:
+    async def check_permissions(self, input: DynamicMcpToolInput, ctx: ToolExecutionContext) -> PermissionDecision:
         return PermissionDecision("passthrough", updated_input=input)
 
     def json_schema(self) -> dict[str, Any]:
         return dict(self._schema)
 
-    async def call(self, input: McpToolInput, ctx: ToolExecutionContext, on_progress=None) -> ToolResult[dict]:
+    async def call(self, input: DynamicMcpToolInput, ctx: ToolExecutionContext, on_progress=None) -> ToolResult[dict]:
         if ctx.mcp_manager is None:
             raise RuntimeError("MCP manager is not configured.")
         arguments = input.model_dump(mode="json")
@@ -72,7 +134,7 @@ def register_mcp_tools_from_capabilities(registry: ToolRegistry, capabilities: l
     for capability in capabilities:
         if capability.kind != "tool" or not capability.name.strip():
             continue
-        tool = McpTool(capability)
+        tool = DynamicMcpTool(capability)
         if registry.get(tool.name) is not None:
             continue
         registry.register(

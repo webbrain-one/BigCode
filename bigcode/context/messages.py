@@ -76,7 +76,7 @@ class MessageBase:
 class UserMessage(MessageBase):
     """内部用户消息。
 
-    既可以表示真实用户输入，也可以表示工具结果、hook 提醒等 meta 消息。
+    既可以表示真实用户输入，也可以表示工具结果、系统提醒等 meta 消息。
     """
     content: list[ContentBlock] = field(default_factory=list)
 

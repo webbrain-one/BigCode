@@ -33,6 +33,7 @@ class SessionSnapshot:
     message_count: int
     read_file_snapshots: list[dict[str, Any]] = field(default_factory=list)
     loaded_skills: list[str] = field(default_factory=list)
+    active_skills: dict[str, str] = field(default_factory=dict)
     last_verification: dict[str, Any] | None = None
     system_prompt: str | None = None
     compact_auto_failures: int = 0
@@ -219,6 +220,9 @@ def _snapshot_from_dict(data: dict[str, Any]) -> SessionSnapshot | None:
     loaded_skills = data.get("loaded_skills") or []
     if not isinstance(loaded_skills, list):
         loaded_skills = []
+    active_skills = data.get("active_skills") or {}
+    if not isinstance(active_skills, dict):
+        active_skills = {}
     last_verification = data.get("last_verification")
     if not isinstance(last_verification, dict):
         last_verification = None
@@ -233,6 +237,7 @@ def _snapshot_from_dict(data: dict[str, Any]) -> SessionSnapshot | None:
         message_count=_int_or_zero(data.get("message_count")),
         read_file_snapshots=[item for item in read_file_snapshots if isinstance(item, dict)],
         loaded_skills=[str(item) for item in loaded_skills if isinstance(item, str)],
+        active_skills={str(k): str(v) for k, v in active_skills.items() if isinstance(k, str) and isinstance(v, str)},
         last_verification=last_verification,
         system_prompt=str(data["system_prompt"]) if data.get("system_prompt") else None,
         compact_auto_failures=_int_or_zero(data.get("compact_auto_failures")),

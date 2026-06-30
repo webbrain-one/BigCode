@@ -17,7 +17,7 @@ InputT = TypeVar("InputT", bound=BaseModel)
 OutputT = TypeVar("OutputT")
 
 PermissionBehavior = Literal["allow", "deny", "ask", "passthrough"]
-PermissionDecisionReasonType = Literal["ordinary", "rule", "safetyCheck", "requiresUserInteraction", "mode", "hook"]
+PermissionDecisionReasonType = Literal["ordinary", "rule", "safetyCheck", "requiresUserInteraction", "mode"]
 PermissionCategory = Literal["read", "write", "edit", "delete", "bash", "network", "agent", "skill", "mcp", "state"]
 StateEffect = Literal["none", "read_file_state", "workspace_write", "app_state", "external"]
 
@@ -80,7 +80,7 @@ class ToolRunResult(Generic[OutputT]):
 class ToolExecutionContext:
     """工具运行时上下文。
 
-    所有工具都通过它访问 cwd、workspace_roots、权限、hook、任务、技能、MCP 和会话状态。
+    所有工具都通过它访问 cwd、workspace_roots、权限、任务、技能、MCP 和会话状态。
     """
     cwd: Path
     workspace_roots: list[Path]
@@ -88,7 +88,6 @@ class ToolExecutionContext:
     read_file_state: "ReadFileState"
     abort_event: Event
     session_id: str
-    hook_bus: "HookBus | None" = None
     is_non_interactive_session: bool = False
     plan_state: "PlanModeState | None" = None
     task_store: Any | None = None
@@ -104,6 +103,7 @@ class ToolExecutionContext:
     approval_cache: dict[str, bool] | None = None
     force_turn_end: bool = False
     sandbox_config: Any | None = None
+    hook_engine: Any | None = None
 
 
 class BaseTool(ABC, Generic[InputT, OutputT]):

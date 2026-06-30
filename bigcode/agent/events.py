@@ -115,7 +115,7 @@ class PermissionRequested:
 
 @dataclass(frozen=True)
 class PermissionResolved:
-    """工具权限 ask 被用户、hook 或模式策略决议后的可见事件。"""
+    """工具权限 ask 被用户、模式策略或非交互策略决议后的可见事件。"""
 
     session_id: str
     tool_use_id: str

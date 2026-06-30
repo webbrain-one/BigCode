@@ -51,6 +51,18 @@ class ToolRegistry:
         for alias in tool.aliases:
             self._register_name(alias, tool, route)
 
+    def unregister(self, name: str) -> bool:
+        """Unregister a tool by canonical name or alias."""
+        tool = self.get(name)
+        if tool is None:
+            return False
+        names = [registered_name for registered_name, registered_tool in self._tools.items() if registered_tool is tool]
+        for registered_name in names:
+            self._tools.pop(registered_name, None)
+            self._routes.pop(registered_name, None)
+        self._discovered.discard(tool.name)
+        return True
+
     def _register_name(self, name: str, tool: BaseTool, route: ToolRoute | None) -> None:
         """注册单个工具名或别名，并拒绝重复名称。"""
         if name in self._tools:
@@ -172,10 +184,7 @@ def build_default_registry() -> ToolRegistry:
     from .edit.Edit import EditTool
     from .glob.Glob import GlobTool
     from .grep.Grep import GrepTool
-    from .mcp.ExternalPromptGet import ExternalPromptGetTool
-    from .mcp.ExternalPromptList import ExternalPromptListTool
-    from .mcp.ExternalResourceList import ExternalResourceListTool
-    from .mcp.ExternalResourceRead import ExternalResourceReadTool
+    from .mcp.McpTool import McpTool
     from .plan.AskUserQuestion import AskUserQuestionTool
     from .plan.EnterPlanMode import EnterPlanModeTool
     from .plan.ExitPlanMode import ExitPlanModeTool
@@ -223,10 +232,7 @@ def build_default_registry() -> ToolRegistry:
         AskUserQuestionTool(),
         SkillLoadTool(),
         SkillResourceReadTool(),
-        ExternalResourceListTool(),
-        ExternalResourceReadTool(),
-        ExternalPromptListTool(),
-        ExternalPromptGetTool(),
+        McpTool(),
         AgentTool(),
         TaskOutputTool(),
         TaskStopTool(),

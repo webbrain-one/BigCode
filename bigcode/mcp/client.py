@@ -219,13 +219,16 @@ class McpClientManager:
             raise RuntimeError(f"MCP server {server_name!r} is not configured or disabled.")
         from fastmcp import Client  # type: ignore
 
-        config = _client_config(server, log_dir=self.log_dir)
-        client = Client(config)
-        enter = getattr(client, "__aenter__", None)
-        if enter:
-            # 有些 FastMCP Client 支持异步上下文管理。手动进入后缓存，
-            # close_all() 时再统一关闭。
-            client = await enter()
+        try:
+            config = _client_config(server, log_dir=self.log_dir)
+            client = Client(config)
+            enter = getattr(client, "__aenter__", None)
+            if enter:
+                # 有些 FastMCP Client 支持异步上下文管理。手动进入后缓存，
+                # close_all() 时再统一关闭。
+                client = await enter()
+        except Exception as exc:
+            raise RuntimeError(f"MCP server {server_name!r} failed to connect: {exc}") from exc
         self._clients[server_name] = client
         return client
 
@@ -266,6 +269,10 @@ def _client_config(server: McpServerConfig, *, log_dir: Path | None = None) -> A
 def _stdio_log_file(server_name: str, log_dir: Path | None) -> Path | None:
     if log_dir is None:
         return None
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise RuntimeError(f"Failed to create MCP log directory {log_dir}: {exc}") from exc
     safe_name = "".join(ch if ch.isalnum() or ch in {"-", "_"} else "_" for ch in server_name).strip("_")
     return log_dir / f"{safe_name or 'server'}.log"
 

@@ -1,28 +1,30 @@
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
-from bigcode.subagents.definitions import builtin_agent_map
+from bigcode.subagents.definitions import AgentDefinition, builtin_agent_map
+from bigcode.subagents.fork import ForkError, build_forked_messages
 from bigcode.tools.base import BaseTool, PermissionDecision, ToolExecutionContext, ToolResult, ValidationResult
 from bigcode.tools.permissions import build_permission_target, check_content_policy, check_mode_policy_for_target
 
 
 class AgentToolInput(BaseModel):
     prompt: str
-    subagent_type: str | None = Field(default="general-purpose")
-    description: str | None = None
+    description: str
+    subagent_type: str | None = None
     model: str | None = None
     background: bool = False
     run_in_background: bool | None = False
+    name: str | None = None
+    isolation: str | None = None
 
 
 class AgentTool(BaseTool[AgentToolInput, dict]):
     name = "Agent"
     description = (
-        "Run a built-in subAgent synchronously or as an in-process background task. Use this to delegate complex "
-        "exploration, planning, implementation, or verification when a focused sub-agent can work independently. "
-        "Provide the subagent_type and a complete prompt with scope, constraints, and expected output. Background "
-        "runs return an id; use TaskOutput to inspect results."
+        "Run a SubAgent in an isolated context. Specify subagent_type for a predefined agent, or leave it empty "
+        "to fork the current conversation as a background worker. Provide a complete prompt, short description, "
+        "and expected output. Background runs return an id; results are also injected as task notifications."
     )
     input_model = AgentToolInput
     permission_category = "agent"
@@ -36,16 +38,20 @@ class AgentTool(BaseTool[AgentToolInput, dict]):
         return False
 
     def is_read_only(self, input: AgentToolInput, ctx: ToolExecutionContext) -> bool:
-        subagent_type = input.subagent_type or "general-purpose"
-        return subagent_type in {"explorer", "planAgent"} and not (input.background or input.run_in_background)
+        definition = _resolve_definition(ctx, input.subagent_type) if input.subagent_type else None
+        return bool(definition and definition.permission_mode == "plan" and not (input.background or input.run_in_background))
 
     async def validate_input(self, input: AgentToolInput, ctx: ToolExecutionContext) -> ValidationResult:
         if not input.prompt.strip():
             return ValidationResult(False, "prompt must not be empty.")
-        subagent_type = input.subagent_type or "general-purpose"
-        if subagent_type not in builtin_agent_map():
-            available = ", ".join(sorted(builtin_agent_map()))
-            return ValidationResult(False, f"Unknown subAgent type: {subagent_type}. Available types: {available}")
+        if not input.description.strip():
+            return ValidationResult(False, "description must not be empty.")
+        if input.isolation and input.isolation not in {"worktree"}:
+            return ValidationResult(False, "isolation must be 'worktree' when provided.")
+        if input.subagent_type:
+            if _resolve_definition(ctx, input.subagent_type) is None:
+                available = ", ".join(_available_agents(ctx))
+                return ValidationResult(False, f"Unknown subAgent type: {input.subagent_type}. Available types: {available}")
         return ValidationResult(True)
 
     async def check_permissions(self, input: AgentToolInput, ctx: ToolExecutionContext) -> PermissionDecision:
@@ -59,21 +65,57 @@ class AgentTool(BaseTool[AgentToolInput, dict]):
         return PermissionDecision("passthrough", updated_input=input)
 
     async def call(self, input: AgentToolInput, ctx: ToolExecutionContext, on_progress=None) -> ToolResult[dict]:
-        agents = builtin_agent_map()
-        subagent_type = input.subagent_type or "general-purpose"
-        definition = agents.get(subagent_type)
-        if not definition:
-            available = ", ".join(sorted(agents))
-            raise RuntimeError(f"Unknown subAgent type: {subagent_type}. Available types: {available}")
         if ctx.agent_session is None:
             return ToolResult(
                 {
                     "status": "unavailable",
-                    "agent": definition.name,
+                    "agent": input.subagent_type or "fork",
                     "result": "Agent session is not available; run this task in the main session.",
                 }
             )
-        description = _description_for(input, definition.description)
+        if input.isolation == "worktree":
+            raise RuntimeError("SubAgent isolation='worktree' is not implemented in BigCode yet.")
+
+        description = input.description.strip()[:120]
+        if input.subagent_type is None:
+            definition = AgentDefinition(
+                name="fork",
+                description="Forked from parent conversation",
+                system_prompt=getattr(ctx.agent_session, "system_prompt", ""),
+                disallowed_tools=[],
+                model=None,
+                permission_mode="dontAsk",
+                max_turns=50,
+                source="fork",
+            )
+            try:
+                initial_messages = build_forked_messages(ctx.agent_session.messages, input.prompt)
+            except ForkError as exc:
+                raise RuntimeError(str(exc)) from exc
+            state = ctx.agent_session.start_background_subagent(
+                definition,
+                input.prompt,
+                description=description,
+                model_ref=input.model,
+                initial_messages=initial_messages,
+            )
+            return ToolResult(
+                {
+                    "status": "async_launched",
+                    "agent_id": state.agent_id,
+                    "agent_type": definition.name,
+                    "description": state.description,
+                    "prompt": state.prompt,
+                    "output_file": state.output_file,
+                }
+            )
+
+        definition = _resolve_definition(ctx, input.subagent_type)
+        if definition is None:
+            available = ", ".join(_available_agents(ctx))
+            raise RuntimeError(f"Unknown subAgent type: {input.subagent_type}. Available types: {available}")
+        if definition.isolation == "worktree":
+            raise RuntimeError("SubAgent isolation='worktree' is not implemented in BigCode yet.")
         if input.background or input.run_in_background or definition.background:
             state = ctx.agent_session.start_background_subagent(definition, input.prompt, description=description, model_ref=input.model)
             return ToolResult(
@@ -103,11 +145,17 @@ class AgentTool(BaseTool[AgentToolInput, dict]):
         )
 
 
-def _description_for(input: AgentToolInput, fallback: str) -> str:
-    if input.description and input.description.strip():
-        return input.description.strip()[:120]
-    for line in input.prompt.splitlines():
-        text = line.strip()
-        if text:
-            return text[:120]
-    return fallback[:120]
+def _resolve_definition(ctx: ToolExecutionContext, subagent_type: str | None) -> AgentDefinition | None:
+    if not subagent_type:
+        return None
+    session = ctx.agent_session
+    if session is not None and hasattr(session, "agent_definition_loader"):
+        return session.agent_definition_loader.get(subagent_type)
+    return builtin_agent_map().get(subagent_type)
+
+
+def _available_agents(ctx: ToolExecutionContext) -> list[str]:
+    session = ctx.agent_session
+    if session is not None and hasattr(session, "agent_definition_loader"):
+        return [definition.name for definition in session.agent_definition_loader.list_agents()]
+    return sorted(builtin_agent_map())
