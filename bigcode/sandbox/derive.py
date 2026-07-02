@@ -1,7 +1,6 @@
 """Derive sandbox configuration from permission rules (1:1 mapping)."""
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -17,6 +16,7 @@ from .models import FilesystemSandboxConfig, SandboxConfig
 # ---------------------------------------------------------------------------
 
 _BARE_GIT_REPO_FILES = ["HEAD", "objects", "refs", "hooks", "config"]
+_VIRTUAL_RUNTIME_DENY_EXCLUSIONS = {Path("/dev"), Path("/proc"), Path("/sys")}
 
 
 def _detect_bare_git_repo_files(cwd: Path) -> tuple[list[str], list[str]]:
@@ -45,11 +45,7 @@ def _detect_bare_git_repo_files(cwd: Path) -> tuple[list[str], list[str]]:
 
 
 def _collect_hard_deny_write_paths(
-    config_roots: list[Path],
-    bigcode_home: Path,
     cwd: Path,
-    skill_roots: list[Path],
-    agent_roots: list[Path],
 ) -> tuple[list[str], list[str]]:
     """Collect all hard-coded deny-write paths.
 
@@ -57,33 +53,11 @@ def _collect_hard_deny_write_paths(
     """
     deny: list[str] = []
 
-    # 1. Config files in every config root (settings, models, MCP)
-    for root in config_roots:
-        for name in ("settings.json", "settings.local.json", "models.json", "mcp.json"):
-            deny.append(str(root / name))
-
-    # 2. .bigcode/{skills,commands,agents} in every config root
-    for root in config_roots:
-        for sub in ("skills", "commands", "agents"):
-            deny.append(str(root / sub))
-
-    # 3. User-level ~/.bigcode/{skills,commands,agents}
-    for sub in ("skills", "commands", "agents"):
-        deny.append(str(bigcode_home / sub))
-
-    # 4. Skill roots (additional paths where skills are loaded from)
-    for skill_root in skill_roots:
-        deny.append(str(skill_root))
-
-    # 5. Agent roots
-    for agent_root in agent_roots:
-        deny.append(str(agent_root))
-
-    # 6. System paths from hard-coded deny prefixes
     for prefix in SYSTEM_DENY_PREFIXES:
+        if prefix in _VIRTUAL_RUNTIME_DENY_EXCLUSIONS:
+            continue
         deny.append(str(prefix))
 
-    # 7. Bare git repo files
     bare_deny, bare_scrub = _detect_bare_git_repo_files(cwd)
     deny.extend(bare_deny)
 
@@ -106,6 +80,8 @@ def derive_sandbox_config(
     agent_roots: list[Path],
     bigcode_home: Path,
     temp_dir: str,
+    extra_allow_write: list[Path] | None = None,
+    extra_allow_read: list[Path] | None = None,
 ) -> SandboxConfig:
     """Derive the effective sandbox config from permission rules.
 
@@ -126,6 +102,8 @@ def derive_sandbox_config(
     fs.allow_write.append(temp_dir)
     for root in workspace_roots:
         fs.allow_write.append(str(root))
+    for root in extra_allow_write or []:
+        fs.allow_write.append(str(root.resolve(strict=False)))
 
     # --- allowWrite: from Edit/Write allow rules ---
     for rule in permission_context.always_allow:
@@ -135,9 +113,7 @@ def derive_sandbox_config(
                 fs.allow_write.append(resolved)
 
     # --- denyWrite: hard-coded ---
-    hard_deny, scrub_paths = _collect_hard_deny_write_paths(
-        config_roots, bigcode_home, cwd, skill_roots, agent_roots
-    )
+    hard_deny, scrub_paths = _collect_hard_deny_write_paths(cwd)
     for path in hard_deny:
         if path not in fs.deny_write:
             fs.deny_write.append(path)
@@ -155,6 +131,8 @@ def derive_sandbox_config(
             resolved = _resolve_sandbox_path(rule.pattern, cwd)
             if resolved:
                 fs.deny_read.append(resolved)
+    for root in extra_allow_read or []:
+        fs.allow_read.append(str(root.resolve(strict=False)))
 
     # --- Network: from WebFetch rules ---
     network = sandbox_config.network

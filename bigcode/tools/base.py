@@ -90,7 +90,6 @@ class ToolExecutionContext:
     session_id: str
     is_non_interactive_session: bool = False
     plan_state: "PlanModeState | None" = None
-    task_store: Any | None = None
     plan_store: Any | None = None
     skill_registry: Any | None = None
     mcp_manager: Any | None = None

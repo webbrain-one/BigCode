@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from bigcode.agent.events import PermissionRequested, PermissionResolved, StatusEvent, StreamEvent, ToolCompleted, ToolStarted, TurnCompleted
@@ -78,6 +79,25 @@ class FakePromptUI:
         if isinstance(value, BaseException):
             raise value
         return str(value)
+
+
+class BlockingThenEofPromptUI:
+    created: "BlockingThenEofPromptUI | None" = None
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        self.calls = 0
+        self.cancelled = False
+        BlockingThenEofPromptUI.created = self
+
+    async def read_prompt(self) -> str:
+        self.calls += 1
+        if self.calls == 1:
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                self.cancelled = True
+                raise
+        raise EOFError
 
 
 class UIInteractionTests(unittest.TestCase):
@@ -255,6 +275,51 @@ class UIInteractionTests(unittest.TestCase):
             asyncio.run(repl._run_tty_loop())
 
         self.assertEqual(restored, [True])
+
+    def test_tty_loop_runs_lead_turn_when_mailbox_message_arrives(self) -> None:
+        class FakeTeamManager:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def drain_lead_mailbox(self) -> list[str]:
+                self.calls += 1
+                if self.calls == 1:
+                    return ['<team-notification team="story">from=writer: done</team-notification>']
+                return []
+
+        class FakeSession:
+            session_id = "sess"
+            model_ref = "model"
+            team_role = "lead"
+
+            def __init__(self) -> None:
+                self.config = SimpleNamespace(project_state_dir=Path("/tmp"))
+                self.team_manager = FakeTeamManager()
+                self.abort_event = Event()
+                self.turns: list[str] = []
+
+            async def run_turn_stream(self, prompt: str):
+                self.turns.append(prompt)
+                yield TurnCompleted("sess", "done", "end_turn", 0)
+
+        restored: list[bool] = []
+        session = FakeSession()
+        ui = FakeUI()
+        repl = BigCodeRepl(session, ui=ui)  # type: ignore[arg-type]
+        repl._lead_mailbox_poll_interval = 0.01
+        BlockingThenEofPromptUI.created = None
+
+        with patch("bigcode.ui.repl.BigCodePromptUI", BlockingThenEofPromptUI), patch(
+            "bigcode.ui.repl._capture_terminal_restore", lambda **kwargs: lambda: restored.append(True)
+        ):
+            asyncio.run(repl._run_tty_loop())
+
+        self.assertEqual(session.turns, ['<team-notification team="story">from=writer: done</team-notification>'])
+        self.assertIsNotNone(BlockingThenEofPromptUI.created)
+        assert BlockingThenEofPromptUI.created is not None
+        self.assertTrue(BlockingThenEofPromptUI.created.cancelled)
+        self.assertIn(("print", ('<team-notification team="story">from=writer: done</team-notification>',), "\n"), ui.calls)
+        self.assertEqual(restored, [True, True])
 
     def test_sane_terminal_settings_force_echo_and_canonical_mode(self) -> None:
         class FakeTermios:

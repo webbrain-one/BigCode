@@ -10,7 +10,13 @@ import re
 from pydantic import BaseModel, Field
 
 from bigcode.tools.base import BaseTool, PermissionDecision, ToolExecutionContext, ToolResult, ValidationResult
-from bigcode.tools.permissions import build_permission_target, check_content_policy, check_mode_policy_for_target, classify_bash
+from bigcode.tools.permissions import (
+    build_permission_target,
+    check_content_policy,
+    check_mode_policy_for_target,
+    check_team_lead_git_boundary,
+    classify_bash,
+)
 from bigcode.tools.permissions.models import PermissionTarget
 from bigcode.tools.permissions.pipeline import _engine_from_context
 
@@ -66,6 +72,12 @@ class BashTool(BaseTool[BashInput, dict]):
 
         # 2. Mode policy (plan mode restrictions)
         decision = check_mode_policy_for_target(target, ctx, self)
+        if decision:
+            return decision
+
+        # 2b. Team lead sessions can integrate teammate commits but cannot
+        # create the final user commit or alter git identity/remotes.
+        decision = check_team_lead_git_boundary(target, ctx)
         if decision:
             return decision
 

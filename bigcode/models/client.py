@@ -357,7 +357,7 @@ class AnthropicClient(LLMClient):
 
 
 class OpenAIClient(LLMClient):
-    """基于 ``openai.AsyncOpenAI`` Responses API 的流式客户端。"""
+    """基于 ``openai.AsyncOpenAI`` Chat Completions API 的流式客户端。"""
 
     def __init__(self, model: ResolvedModel, *, client: Any | None = None) -> None:
         super().__init__(model)
@@ -378,6 +378,18 @@ class OpenAIClient(LLMClient):
             self._client = openai.AsyncOpenAI(**kwargs)
         return self._client
 
+    def _build_messages(
+        self,
+        system_prompt: str,
+        messages: list[Any],
+    ) -> list[dict[str, Any]]:
+        result: list[dict[str, Any]] = []
+        if system_prompt:
+            result.append({"role": "system", "content": system_prompt})
+        for message in messages:
+            result.append(_message_to_dict(message))
+        return result
+
     def _request_kwargs(
         self,
         system_prompt: str,
@@ -386,12 +398,11 @@ class OpenAIClient(LLMClient):
     ) -> dict[str, Any]:
         kwargs: dict[str, Any] = {
             "model": self.model.model_id,
-            "input": [_message_to_dict(message) for message in messages],
-            "max_output_tokens": self.max_output_tokens,
+            "messages": self._build_messages(system_prompt, messages),
+            "max_tokens": self.max_output_tokens,
             "stream": True,
+            "stream_options": {"include_usage": True},
         }
-        if system_prompt:
-            kwargs["instructions"] = system_prompt
         if tools and self.model.capabilities.supports_tools:
             kwargs["tools"] = _openai_tools(tools)
         if self.model.temperature is not None:
@@ -399,17 +410,14 @@ class OpenAIClient(LLMClient):
         return kwargs
 
     @staticmethod
-    def _stop_reason(response: Any) -> str:
-        output = getattr(response, "output", []) or []
-        if any(getattr(item, "type", "") == "function_call" for item in output):
+    def _stop_reason(finish_reason: str | None) -> str:
+        if finish_reason == "tool_calls":
             return "tool_use"
-        if getattr(response, "status", None) == "incomplete":
-            details = getattr(response, "incomplete_details", None)
-            reason = getattr(details, "reason", None)
-            if reason == "max_output_tokens":
-                return "max_tokens"
-            return reason or "incomplete"
-        return "end_turn"
+        if finish_reason == "length":
+            return "max_tokens"
+        if finish_reason == "stop":
+            return "end_turn"
+        return finish_reason or "end_turn"
 
     async def stream(
         self,
@@ -422,53 +430,78 @@ class OpenAIClient(LLMClient):
             raise AuthenticationError(f"Missing API key for model {self.model.ref}: set environment variable {self.model.api_key_env}.")
 
         stream_ended = False
-        calls_by_item_id: dict[str, dict[str, str]] = {}
+        tool_call_states: dict[int, dict[str, Any]] = {}
+        finish_reason: str | None = None
+        input_tokens = 0
+        output_tokens = 0
 
         try:
             client = self._get_client()
-            response_stream = await client.responses.create(**self._request_kwargs(system_prompt, messages, tools or []))
-            async for event in response_stream:
-                event_type = getattr(event, "type", "")
+            response_stream = await client.chat.completions.create(**self._request_kwargs(system_prompt, messages, tools or []))
+            async for chunk in response_stream:
+                choices = getattr(chunk, "choices", None)
+                if not choices:
+                    continue
+                delta = getattr(choices[0], "delta", None)
+                if delta is None:
+                    continue
 
-                if event_type == "response.output_text.delta":
-                    yield TextDelta(text=event.delta)
+                chunk_finish = getattr(choices[0], "finish_reason", None)
+                if chunk_finish:
+                    finish_reason = chunk_finish
 
-                elif event_type == "response.output_item.added":
-                    item = event.item
-                    if getattr(item, "type", "") == "function_call":
-                        item_id = getattr(item, "id", None) or item.call_id
+                delta_content = getattr(delta, "content", None)
+                if delta_content:
+                    yield TextDelta(text=delta_content)
+
+                delta_tool_calls = getattr(delta, "tool_calls", None) or []
+                for tc_delta in delta_tool_calls:
+                    index = getattr(tc_delta, "index", 0)
+                    tc_id = getattr(tc_delta, "id", None)
+                    tc_func = getattr(tc_delta, "function", None)
+
+                    if tc_id:
                         state = {
-                            "id": item.call_id,
-                            "name": item.name,
-                            "json": getattr(item, "arguments", "") or "",
+                            "id": tc_id,
+                            "name": getattr(tc_func, "name", "") if tc_func else "",
+                            "json": getattr(tc_func, "arguments", "") if tc_func else "",
                         }
-                        calls_by_item_id[item_id] = state
-                        yield ToolCallStart(id=item.call_id, name=item.name)
+                        tool_call_states[index] = state
+                        yield ToolCallStart(id=tc_id, name=state["name"])
+                    elif tc_func and index in tool_call_states:
+                        state = tool_call_states[index]
+                        partial_args = getattr(tc_func, "arguments", "") or ""
+                        if partial_args:
+                            state["json"] += partial_args
+                            yield ToolCallDelta(id=state["id"], partial_json=partial_args)
 
-                elif event_type == "response.function_call_arguments.delta":
-                    state = calls_by_item_id[event.item_id]
-                    state["json"] += event.delta
-                    yield ToolCallDelta(id=state["id"], partial_json=event.delta)
+                # Finalize tool calls when finish_reason signals completion
+                if finish_reason == "tool_calls" and chunk_finish == finish_reason:
+                    for index, state in list(tool_call_states.items()):
+                        yield ToolCallComplete(
+                            id=state["id"],
+                            name=state["name"],
+                            input=_decode_tool_input(state["json"]),
+                        )
+                        del tool_call_states[index]
 
-                elif event_type == "response.function_call_arguments.done":
-                    state = calls_by_item_id.pop(event.item_id)
-                    raw_arguments = event.arguments or state["json"]
-                    yield ToolCallComplete(id=state["id"], name=event.name or state["name"], input=_decode_tool_input(raw_arguments))
+                usage = getattr(chunk, "usage", None)
+                if usage is not None:
+                    input_tokens = getattr(usage, "prompt_tokens", 0) or 0
+                    output_tokens = getattr(usage, "completion_tokens", 0) or 0
 
-                elif event_type == "response.completed":
-                    response = event.response
-                    usage = getattr(response, "usage", None)
+                if finish_reason and finish_reason != "tool_calls":
+                    for index in list(tool_call_states.keys()):
+                        del tool_call_states[index]
                     yield StreamEnd(
-                        stop_reason=self._stop_reason(response),
-                        input_tokens=getattr(usage, "input_tokens", 0) or 0,
-                        output_tokens=getattr(usage, "output_tokens", 0) or 0,
-                        cache_read_input_tokens=getattr(usage, "cache_read_input_tokens", 0) or 0,
-                        cache_creation_input_tokens=getattr(usage, "cache_creation_input_tokens", 0) or 0,
+                        stop_reason=self._stop_reason(finish_reason),
+                        input_tokens=input_tokens,
+                        output_tokens=output_tokens,
                     )
                     stream_ended = True
 
             if not stream_ended:
-                yield StreamEnd(None, 0, 0)
+                yield StreamEnd(self._stop_reason(finish_reason), input_tokens, output_tokens)
 
         except asyncio.CancelledError:
             raise

@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -63,14 +64,25 @@ def main(argv: list[str] | None = None) -> None:
     if args.event_stream != "off" and args.command != "run":
         raise SystemExit("--event-stream is currently supported only with `bigcode run`.")
 
-    session_id = args.arg if args.command == "resume" else None
+    teammate_session_id = os.environ.get("BIGCODE_TEAM_AGENT_ID", "").strip() or None
+    teammate_transcript_path = os.environ.get("BIGCODE_TEAM_TRANSCRIPT_PATH", "").strip() or None
+    teammate_prompt = _load_teammate_prompt()
+    session_id = args.arg if args.command == "resume" else teammate_session_id
     # repl、resume、run 最终都会创建 AgentSession；区别主要是是否带 session_id，
     # 以及 run 只执行一次 prompt，repl 会进入循环。
-    session = AgentSession(config, session_id=session_id, model_ref=args.model_ref, non_interactive=args.non_interactive)
+    session = AgentSession(
+        config,
+        session_id=session_id,
+        model_ref=args.model_ref,
+        non_interactive=args.non_interactive,
+        transcript_path=Path(teammate_transcript_path) if teammate_transcript_path else None,
+        load_transcript=bool(teammate_transcript_path) or args.command == "resume",
+    )
     if args.command == "run":
-        if not args.arg:
+        prompt = args.arg or teammate_prompt
+        if not prompt and session.team_role != "teammate":
             raise SystemExit("bigcode run requires a prompt argument")
-        asyncio.run(_run_once(session, args.arg, event_stream=args.event_stream))
+        asyncio.run(_run_once(session, prompt, event_stream=args.event_stream))
         return
     try:
         asyncio.run(run_repl(session))
@@ -82,6 +94,8 @@ async def _run_once(session: AgentSession, prompt: str, *, event_stream: str = "
     """启动 session 并执行一次非交互式 prompt。"""
     try:
         await session.start()
+        if session.team_role == "teammate" and event_stream == "off":
+            return await _run_teammate_loop(session, prompt)
         if event_stream == "jsonl":
             async for event in session.run_turn_stream(prompt):
                 sys.stdout.write(json.dumps(serialize_agent_event(event), ensure_ascii=False, sort_keys=True))
@@ -98,6 +112,51 @@ async def _run_once(session: AgentSession, prompt: str, *, event_stream: str = "
         return None
     finally:
         await session.shutdown()
+
+
+async def _run_teammate_loop(session: AgentSession, prompt: str):
+    mailbox = session.team_manager.get_mailbox(session.team_name or "")
+    team = session.team_manager.get_team(session.team_name or "")
+    if mailbox is None or team is None:
+        ui = BigCodeTUI(enabled=True)
+        renderer = BigCodeStreamRenderer(ui)
+        try:
+            async for event in session.run_turn_stream(prompt):
+                renderer.handle(event)
+        finally:
+            renderer.close()
+        return None
+    next_prompt = prompt
+    ui = BigCodeTUI(enabled=True)
+    renderer = BigCodeStreamRenderer(ui)
+    try:
+        while True:
+            async for event in session.run_turn_stream(next_prompt):
+                renderer.handle(event)
+            if session.teammate_name:
+                session.team_manager.set_member_idle(session.team_name or "", session.teammate_name)
+            while True:
+                await asyncio.sleep(0.5)
+                queued = mailbox.consume(session.session_id)
+                if not queued:
+                    continue
+                shutdown = next((item for item in queued if item.message_type == "shutdown_request"), None)
+                if shutdown is not None:
+                    return None
+                parts = [f'<team-mailbox team="{session.team_name}" teammate="{session.teammate_name}">']
+                for item in queued:
+                    parts.append(
+                        f'from={item.from_agent} type={item.message_type} summary="{item.summary}": {item.content}'
+                    )
+                parts.append("</team-mailbox>")
+                reminder = "\n".join(parts)
+                next_prompt = f"{queued[-1].content}\n\n{reminder}" if queued[-1].content else reminder
+                if session.teammate_name:
+                    session.team_manager.mark_member_active(session.team_name or "", session.teammate_name)
+                break
+    finally:
+        session.team_manager.on_teammate_completed(session.session_id)
+        renderer.close()
 
 
 def _render_resume_list(items: list[SessionListItem]) -> str:
@@ -125,6 +184,22 @@ def _format_time(timestamp: float) -> str:
     if not timestamp:
         return ""
     return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(timestamp))
+
+
+def _load_teammate_prompt() -> str:
+    prompt_path = os.environ.get("BIGCODE_TEAM_PROMPT_FILE", "").strip()
+    if not prompt_path:
+        return ""
+    path = Path(prompt_path)
+    try:
+        content = path.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return content
 
 
 if __name__ == "__main__":

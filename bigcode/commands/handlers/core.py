@@ -57,7 +57,7 @@ async def handle_clear(ctx: CommandContext) -> bool:
 async def handle_doctor(ctx: CommandContext) -> bool:
     parts = _split_args(ctx.args)
     report = await build_doctor_report(
-        ctx.session.config,
+        getattr(ctx.session, "runtime_config", ctx.session.config),
         model_ref=ctx.session.model_ref,
         probe="--no-probe" not in parts,
         timeout=_parse_timeout(parts),
@@ -123,7 +123,7 @@ async def handle_session(ctx: CommandContext) -> bool:
     rows = {
         "session": ctx.session.session_id,
         "model": ctx.session.model_ref,
-        "cwd": ctx.session.config.cwd,
+        "cwd": getattr(ctx.session, "effective_cwd", ctx.session.config.cwd),
         "messages": len(ctx.session.messages),
         "transcript": getattr(transcript, "path", None) or getattr(transcript, "file_path", None) or "(unknown)",
         "snapshot": "enabled" if ctx.session.persist_snapshot else "disabled",
@@ -211,7 +211,7 @@ async def handle_skill(ctx: CommandContext) -> bool:
 
 async def handle_permission(ctx: CommandContext) -> bool:
     parts = _split_args(ctx.args)
-    valid_modes = {"default", "acceptEdits", "plan", "bypassPermissions", "dontAsk"}
+    valid_modes = {"default", "acceptEdits", "plan", "bypassPermissions", "dontAsk", "auto"}
     if not parts:
         ctx.ui.print(f"permission mode: {ctx.session.permission_context.mode}")
         return False
@@ -243,7 +243,7 @@ async def handle_memory(ctx: CommandContext) -> bool:
 def _status_rows(session: Any) -> dict[str, Any]:
     rows: dict[str, Any] = {
         "session": session.session_id,
-        "cwd": session.config.cwd,
+        "cwd": getattr(session, "effective_cwd", session.config.cwd),
         "model": session.model_ref,
         "protocol": session.model_protocol_label(),
         "permission mode": session.permission_context.mode,
@@ -252,14 +252,6 @@ def _status_rows(session: Any) -> dict[str, Any]:
     }
     if session.last_verification:
         rows["last verification"] = f"{session.last_verification.get('command')} (exit {session.last_verification.get('exit_code')})"
-    counts = session.agent_task_store.status_counts()
-    total_background = sum(counts.values())
-    rows["background subagents"] = (
-        f"{total_background} "
-        f"(queued {counts.get('queued', 0)}, running {counts.get('running', 0)}, "
-        f"completed {counts.get('completed', 0)}, failed {counts.get('failed', 0)}, "
-        f"cancelled {counts.get('cancelled', 0)})"
-    )
     rows["fastmcp available"] = session.mcp_manager.fastmcp_available
     return rows
 
@@ -401,7 +393,7 @@ PERMISSION_COMMAND = Command(
     aliases=["perm"],
     description="Show or set the current permission mode",
     usage="/permission [mode]",
-    arg_prompt="mode is one of default, acceptEdits, plan, bypassPermissions, dontAsk",
+    arg_prompt="mode is one of default, acceptEdits, plan, bypassPermissions, dontAsk, auto",
     type=CommandType.LOCAL,
     handler=handle_permission,
 )

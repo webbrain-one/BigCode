@@ -40,6 +40,9 @@ class SessionSnapshot:
     compact_turn_index: int = 0
     tool_budget_seen_ids: list[str] = field(default_factory=list)
     tool_budget_replacements: dict[str, str] = field(default_factory=dict)
+    team_name: str | None = None
+    teammate_name: str | None = None
+    team_role: str | None = None
     updated_at: float = field(default_factory=time.time)
     version: int = SNAPSHOT_VERSION
 
@@ -248,6 +251,9 @@ def _snapshot_from_dict(data: dict[str, Any]) -> SessionSnapshot | None:
         tool_budget_replacements={
             str(k): str(v) for k, v in (data.get("tool_budget_replacements") or {}).items()
         },
+        team_name=str(data["team_name"]) if data.get("team_name") else None,
+        teammate_name=str(data["teammate_name"]) if data.get("teammate_name") else None,
+        team_role=str(data["team_role"]) if data.get("team_role") else None,
         updated_at=float(data.get("updated_at") or 0.0),
         version=_int_or_zero(data.get("version")) or SNAPSHOT_VERSION,
     )

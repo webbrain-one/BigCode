@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import TestCase
+from threading import Event
 
+from bigcode.agent.session import _linked_git_metadata_sandbox_paths
 from bigcode.sandbox import (
     BubblewrapBuilder,
     FilesystemSandboxConfig,
@@ -15,7 +18,8 @@ from bigcode.sandbox import (
     detect_platform,
     should_use_sandbox,
 )
-from bigcode.tools.permissions.models import PermissionRule, ToolPermissionContext
+from bigcode.tools.permissions.models import PermissionRule, PermissionTarget, ToolPermissionContext
+from bigcode.tools.permissions.safety import check_hard_deny
 
 
 class PlatformDetectionTests(TestCase):
@@ -78,7 +82,7 @@ class DeriveSandboxConfigTests(TestCase):
         self.agent_roots = [Path("/home/test/.bigcode/agents")]
         self.bigcode_home = Path("/home/test/.bigcode")
 
-    def _derive(self, permission_context, sandbox_config=...):
+    def _derive(self, permission_context, sandbox_config=..., **kwargs):
         if sandbox_config is ...:
             sandbox_config = SandboxConfig(enabled=True)
         return derive_sandbox_config(
@@ -91,6 +95,7 @@ class DeriveSandboxConfigTests(TestCase):
             agent_roots=self.agent_roots,
             bigcode_home=self.bigcode_home,
             temp_dir="/tmp",
+            **kwargs,
         )
 
     def test_returns_disabled_when_none(self):
@@ -108,32 +113,22 @@ class DeriveSandboxConfigTests(TestCase):
         result = self._derive(ctx)
         self.assertIn(str(self.cwd), result.filesystem.allow_write)
 
-    def test_settings_json_in_deny_write(self):
+    def test_default_allow_write_includes_cwd_workspace_and_temp(self):
         ctx = ToolPermissionContext(mode="default")
         result = self._derive(ctx)
-        deny = result.filesystem.deny_write
-        self.assertIn(str(self.cwd / ".bigcode" / "settings.json"), deny)
-        self.assertIn(str(self.cwd / ".bigcode" / "settings.local.json"), deny)
-        self.assertIn(str(self.cwd / ".bigcode" / "models.json"), deny)
-        self.assertIn(str(self.cwd / ".bigcode" / "mcp.json"), deny)
-        self.assertIn(str(Path("/home/test/.bigcode/settings.json")), deny)
-        self.assertIn(str(Path("/home/test/.bigcode/models.json")), deny)
+        allow = result.filesystem.allow_write
+        self.assertIn(str(self.cwd), allow)
+        self.assertIn(str(self.workspace_roots[0]), allow)
+        self.assertIn("/tmp", allow)
 
-    def test_skills_in_deny_write(self):
+    def test_default_deny_write_does_not_inject_bigcode_config_roots(self):
         ctx = ToolPermissionContext(mode="default")
         result = self._derive(ctx)
         deny = result.filesystem.deny_write
-        self.assertIn(str(self.cwd / ".bigcode" / "skills"), deny)
-        self.assertIn(str(Path("/home/test/.bigcode/skills")), deny)
-
-    def test_commands_and_agents_in_deny_write(self):
-        ctx = ToolPermissionContext(mode="default")
-        result = self._derive(ctx)
-        deny = result.filesystem.deny_write
-        self.assertIn(str(self.cwd / ".bigcode" / "commands"), deny)
-        self.assertIn(str(self.cwd / ".bigcode" / "agents"), deny)
-        self.assertIn(str(Path("/home/test/.bigcode/commands")), deny)
-        self.assertIn(str(Path("/home/test/.bigcode/agents")), deny)
+        self.assertNotIn(str(self.cwd / ".bigcode" / "settings.json"), deny)
+        self.assertNotIn(str(self.cwd / ".bigcode" / "models.json"), deny)
+        self.assertNotIn(str(self.cwd / ".bigcode" / "skills"), deny)
+        self.assertNotIn(str(Path("/home/test/.bigcode/agents")), deny)
 
     def test_edit_allow_rule_to_allow_write(self):
         ctx = ToolPermissionContext(
@@ -204,6 +199,22 @@ class DeriveSandboxConfigTests(TestCase):
         for prefix in ["/bin", "/usr", "/etc"]:
             self.assertIn(prefix, deny)
 
+    def test_virtual_runtime_dirs_not_in_default_deny_write(self):
+        ctx = ToolPermissionContext(mode="default")
+        result = self._derive(ctx)
+        deny = result.filesystem.deny_write
+        for prefix in ["/dev", "/proc", "/sys"]:
+            self.assertNotIn(prefix, deny)
+
+    def test_explicit_virtual_dir_deny_write_is_preserved(self):
+        sandbox = SandboxConfig(
+            enabled=True,
+            filesystem=FilesystemSandboxConfig(deny_write=["/dev"]),
+        )
+        ctx = ToolPermissionContext(mode="default")
+        result = self._derive(ctx, sandbox_config=sandbox)
+        self.assertIn("/dev", result.filesystem.deny_write)
+
     def test_preserves_network_config(self):
         sandbox = SandboxConfig(
             enabled=True,
@@ -230,6 +241,44 @@ class DeriveSandboxConfigTests(TestCase):
         self.assertIn("/extra/path", result.filesystem.allow_write)
         self.assertIn("/blocked/path", result.filesystem.deny_write)
 
+    def test_lead_merge_visibility_adds_repo_write_and_team_worktree_reads(self):
+        ctx = ToolPermissionContext(mode="default")
+        repo_root = Path("/home/test/repo")
+        shared_worktrees = Path("/home/test/state/worktrees")
+        teammate_worktree = shared_worktrees / "team-a"
+        result = self._derive(
+            ctx,
+            extra_allow_write=[repo_root],
+            extra_allow_read=[shared_worktrees, teammate_worktree],
+        )
+        self.assertIn(str(repo_root), result.filesystem.allow_write)
+        self.assertIn(str(shared_worktrees), result.filesystem.allow_read)
+        self.assertIn(str(teammate_worktree), result.filesystem.allow_read)
+
+    def test_teammate_sandbox_does_not_gain_lead_merge_roots_by_default(self):
+        ctx = ToolPermissionContext(mode="default")
+        result = self._derive(ctx)
+        self.assertNotIn("/home/test/repo", result.filesystem.allow_write)
+        self.assertNotIn("/home/test/state/worktrees", result.filesystem.allow_read)
+
+    def test_linked_worktree_git_metadata_is_exposed_for_git_commands(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            worktree = base / "worktree"
+            gitdir = base / "repo" / ".git" / "worktrees" / "team-a"
+            commondir = base / "repo" / ".git"
+            worktree.mkdir(parents=True)
+            gitdir.mkdir(parents=True)
+            commondir.mkdir(parents=True, exist_ok=True)
+            (worktree / ".git").write_text(f"gitdir: {gitdir}\n", encoding="utf-8")
+            (gitdir / "commondir").write_text("../../\n", encoding="utf-8")
+
+            allow_write, allow_read = _linked_git_metadata_sandbox_paths(worktree)
+
+        self.assertEqual(allow_write, [gitdir.resolve()])
+        self.assertIn(gitdir.resolve(), allow_read)
+        self.assertIn(commondir.resolve(), allow_read)
+
     def test_preserves_behavior_flags(self):
         sandbox = SandboxConfig(
             enabled=True,
@@ -244,6 +293,57 @@ class DeriveSandboxConfigTests(TestCase):
         self.assertFalse(result.allow_unsandboxed_commands)
         self.assertTrue(result.fail_if_unavailable)
         self.assertEqual(result.excluded_commands, ["docker", "kubectl"])
+
+
+class PathHardDenySafetyTests(TestCase):
+    def test_allows_normal_bigcode_directory_writes_to_continue_to_policy(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            config_dir = root / ".bigcode"
+            config_dir.mkdir()
+            target = PermissionTarget(
+                tool_name="Write",
+                category="write",
+                path=config_dir / "settings.json",
+            )
+            ctx = SimpleNamespace(cwd=root, workspace_roots=[root])
+
+            self.assertIsNone(check_hard_deny(target, ctx))
+
+    def test_denies_sensitive_file_names(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            root.mkdir(exist_ok=True)
+            target = PermissionTarget(
+                tool_name="Write",
+                category="write",
+                path=root / ".env",
+            )
+            ctx = SimpleNamespace(cwd=root, workspace_roots=[root])
+
+            self.assertEqual(check_hard_deny(target, ctx), "Access to sensitive file '.env' is denied.")
+
+    def test_denies_pem_files(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            target = PermissionTarget(
+                tool_name="Write",
+                category="write",
+                path=root / "deploy.pem",
+            )
+            ctx = SimpleNamespace(cwd=root, workspace_roots=[root])
+
+            self.assertEqual(check_hard_deny(target, ctx), "Access to sensitive file 'deploy.pem' is denied.")
+
+    def test_denies_system_path_writes(self):
+        target = PermissionTarget(
+            tool_name="Write",
+            category="write",
+            path=Path("/etc/bigcode-test"),
+        )
+        ctx = SimpleNamespace(cwd=Path("/tmp"), workspace_roots=[Path("/tmp")])
+
+        self.assertEqual(check_hard_deny(target, ctx), "Writes to system path /etc are denied.")
 
 
 class BubblewrapBuilderTests(TestCase):

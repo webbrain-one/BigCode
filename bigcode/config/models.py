@@ -139,6 +139,9 @@ class RuntimeConfig:
     enable_verification_agent: bool = False
     compact: CompactConfig = field(default_factory=CompactConfig)
     sandbox_config: "SandboxConfig | None" = None
+    worktree_symlink_directories: list[str] = field(default_factory=list)
     task_default_list_id: str | None = None
     hooks: list["Hook"] = field(default_factory=list)
     config_errors: list[str] = field(default_factory=list)
+    team_repo_root_override: Path | None = None
+    team_project_state_dir_override: Path | None = None

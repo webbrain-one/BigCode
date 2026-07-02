@@ -13,7 +13,7 @@ from pydantic import BaseModel
 # ---------------------------------------------------------------------------
 
 PermissionMode = Literal[
-    "default", "acceptEdits", "plan", "bypassPermissions", "dontAsk"
+    "default", "acceptEdits", "plan", "bypassPermissions", "dontAsk", "auto"
 ]
 
 

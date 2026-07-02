@@ -5,9 +5,11 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, AsyncIterator, Literal
 
@@ -49,19 +51,29 @@ from bigcode.plan import PlanModeState, PlanStore
 from bigcode.skills import load_skills
 from bigcode.skills.directory import register_skill_tools
 from bigcode.skills.parser import substitute_arguments
-from bigcode.subagents.definitions import AgentDefinition, AgentDefinitionLoader
-from bigcode.subagents.tool_filter import resolve_agent_tools
-from bigcode.subagents.tasks import AgentRunResult, AgentTaskState, AgentTaskStore, render_agent_result, result_to_dict
-from bigcode.tasks import TaskStore
+from bigcode.subagents import AgentDef, AgentLoader, RunningSubagent, TaskManager, resolve_agent_tools, build_teammate_tools, format_task_notification
+from bigcode.subagents.task_manager import RUNNING_SUBAGENT_DONE
 from bigcode.tools.artifacts import ArtifactStore
 from bigcode.tools import ToolExecutionContext, ToolRegistry, ToolRunner, ToolRunResult, ToolUse, build_default_registry
 from bigcode.tools.mcp import register_mcp_tools_from_capabilities
 from bigcode.tools.permissions import ToolPermissionContext, PermissionRule
 from bigcode.tools.read_file_state import ReadFileState
+from bigcode.teams import TeamManager
 from bigcode.utils.ids import new_id
+from bigcode.worktree import WorktreeManager, build_worktree_notice, generate_worktree_name
 
 
 TurnStopReason = Literal["end_turn", "max_steps", "unknown_tool_limit", "cancelled"]
+AUTO_BACKGROUND_AFTER_SECONDS = 120.0
+
+
+def _resolve_model_ref(input_model: str | None, definition_model: str | None, parent_model_ref: str) -> str:
+    """Resolve model reference, filtering out 'inherit' sentinel value."""
+    if input_model and input_model != "inherit":
+        return input_model
+    if definition_model and definition_model != "inherit":
+        return definition_model
+    return parent_model_ref
 
 
 class AgentSession:
@@ -91,6 +103,7 @@ class AgentSession:
         self.config = config
         self.persist_snapshot = persist_snapshot
         self.is_main_thread = is_main_thread
+        registry_provided = registry is not None
 
         # session_id 传进来通常表示“恢复旧会话”；能读到 snapshot 时优先复用旧状态，
         # 读不到时就按新会话处理。这样 resume 和新建会话走同一个初始化路径。
@@ -104,15 +117,25 @@ class AgentSession:
         # 权限上下文会在 Plan Mode、resume 等流程中被修改，所以这里必须复制一份，
         # 不能直接拿 config.permission_context 原对象来改。
         self.permission_context = _clone_permission_context(config.permission_context)
-        if snapshot and snapshot.permission_mode in {"default", "acceptEdits", "plan", "bypassPermissions", "dontAsk"}:
+        if snapshot and snapshot.permission_mode in {"default", "acceptEdits", "plan", "bypassPermissions", "dontAsk", "auto"}:
             self.permission_context.mode = snapshot.permission_mode
+
+        self.base_workspace_roots = _dedupe_paths([*config.workspace_roots])
+        self.effective_cwd = config.cwd
+        self.effective_workspace_roots = list(self.base_workspace_roots)
+        self.runtime_config = _config_with_runtime_paths(config, self.effective_cwd, self.effective_workspace_roots)
+        self.worktree_manager = WorktreeManager(
+            repo_root=str(config.repo_root),
+            project_state_dir=str(config.project_state_dir),
+            symlink_directories=config.worktree_symlink_directories,
+        )
+        restored_worktree = self.worktree_manager.restore_session() if is_main_thread else None
+        if restored_worktree is not None:
+            self.set_effective_cwd(Path(restored_worktree.worktree_path), include_workspace_root=True, save_snapshot=False)
 
         # 从权限规则推导沙箱配置。沙箱只在 Linux/WSL 上生效，
         # 且只包裹 Bash 命令。
-        self.sandbox_config = _init_sandbox_config(
-            config=config,
-            permission_context=self.permission_context,
-        )
+        self.sandbox_config = None
 
         # registry 保存工具定义，runner 负责真正执行工具；二者分开后，
         # 子代理可以拿到“裁剪过的 registry”，但仍复用同一套执行逻辑。
@@ -136,16 +159,18 @@ class AgentSession:
         self.last_verification: dict[str, Any] | None = snapshot.last_verification if snapshot else None
         self.abort_event = abort_event or threading.Event()
         self.plan_state = PlanModeState()
-        self.task_store = TaskStore(config.cwd / ".bigcode" / "tasks")
         self.plan_store = PlanStore(config.plan_default_dir)
-        self.agent_task_store = AgentTaskStore(config.project_state_dir)
-        self._background_subagent_runs: dict[str, asyncio.Task[None]] = {}
-        self._completed_subagent_notifications: asyncio.Queue[str] = asyncio.Queue()
-        self.agent_definition_loader = AgentDefinitionLoader(
-            config.agent_roots,
+        self.task_manager = TaskManager()
+        self.team_manager = TeamManager(
+            project_state_dir=config.project_state_dir,
+            worktree_manager=self.worktree_manager,
+            trace_manager=None,
+        )
+        self.agent_loader = AgentLoader(
+            str(config.cwd),
             enable_verification=config.enable_verification_agent,
         )
-        self.agent_definition_loader.load_all()
+        self.agent_loader.load_all()
         self.skill_registry = load_skills(config.skill_roots)
         self.mcp_manager = McpClientManager(
             config.mcp_servers,
@@ -166,6 +191,30 @@ class AgentSession:
         # 两者都保存，是为了兼顾“能恢复完整历史”和“能快速列出/恢复会话”。
         self.transcript = Transcript(transcript_path or config.project_state_dir / "transcripts" / f"{self.session_id}.jsonl")
         self.artifact_store = ArtifactStore(config.project_state_dir, self.session_id)
+        self.team_name = snapshot.team_name if snapshot else None
+        self.teammate_name = snapshot.teammate_name if snapshot else None
+        self.team_role = snapshot.team_role if snapshot else None
+        self.coordinator_mode = False
+        self.team_max_turns = 50
+        teammate_agent_type = os.environ.get("BIGCODE_TEAM_AGENT_TYPE", "").strip() or None
+        teammate_permission_mode = os.environ.get("BIGCODE_TEAM_PERMISSION_MODE", "").strip() or None
+        teammate_max_turns = os.environ.get("BIGCODE_TEAM_MAX_TURNS", "").strip() or None
+        if not self.team_name:
+            env_team_name = os.environ.get("BIGCODE_TEAM_NAME", "").strip()
+            env_teammate_name = os.environ.get("BIGCODE_TEAMMATE_NAME", "").strip()
+            if env_team_name:
+                self.team_name = env_team_name
+                self.teammate_name = env_teammate_name or None
+                self.team_role = os.environ.get("BIGCODE_TEAM_ROLE", "").strip() or "teammate"
+        if self.team_name:
+            pass
+        if teammate_permission_mode in {"default", "acceptEdits", "plan", "bypassPermissions", "dontAsk", "auto"}:
+            self.permission_context.mode = teammate_permission_mode
+        self.runtime_config = replace(self.runtime_config, permission_context=self.permission_context)
+        if teammate_max_turns and teammate_max_turns.isdigit():
+            self.team_max_turns = max(1, int(teammate_max_turns))
+        if self.team_name and self.team_role == "teammate" and not registry_provided:
+            self._configure_teammate_registry(teammate_agent_type)
         if session_id and load_transcript:
             self.messages = self.transcript.load()
             self._inject_resume_gap_reminder()
@@ -176,6 +225,7 @@ class AgentSession:
         )
         if prompt_snapshot:
             self.system_prompt = prompt_snapshot.prompt
+            self._inject_runtime_environment_update_if_needed(prompt_snapshot)
         elif snapshot and snapshot.system_prompt:
             self.system_prompt = snapshot.system_prompt
             prompt_snapshot = SystemPromptSnapshotMessage(self.system_prompt)
@@ -183,7 +233,7 @@ class AgentSession:
             self.transcript.append(prompt_snapshot)
         else:
             self.system_prompt = build_system_prompt(
-                cwd=self.config.cwd,
+                cwd=self.runtime_config.cwd,
                 repo_root=self.config.repo_root,
                 tool_names=[tool.name for tool in self.registry.list_tools()],
                 instruction_paths=self.config.instruction_paths,
@@ -191,12 +241,14 @@ class AgentSession:
                 permission_mode=self.permission_context.mode,
                 memory_content=self.memory_manager.load_index_for_prompt() if self.memory_manager else "",
             ).render()
+            if self.coordinator_mode:
+                pass
             prompt_snapshot = SystemPromptSnapshotMessage(self.system_prompt)
             self.messages.append(prompt_snapshot)
             self.transcript.append(prompt_snapshot)
             environment = UserMessage(
                 build_environment_context(
-                    config=self.config,
+                    config=self.runtime_config,
                     registry=self.registry,
                     model_ref=self.model_ref,
                     capabilities=self._capabilities(),
@@ -209,6 +261,48 @@ class AgentSession:
         self._active_skill_message_uuid: str | None = None
         self._registered_skill_tools: dict[str, list[str]] = {}
         self._refresh_active_skill_message(save_snapshot=False)
+        self._inject_team_workflow_reminder(save_snapshot=False)
+        if self.team_name and self.team_role == "teammate":
+            team = self.team_manager.get_team(self.team_name)
+            if team is not None:
+                member = team.get_member(self.session_id) or (team.get_member(self.teammate_name or "") if self.teammate_name else None)
+                if member is not None and self.teammate_name is None:
+                    self.teammate_name = member.name
+                if self.teammate_name:
+                    team.set_member_active(self.teammate_name, True)
+                    team.save()
+        self._refresh_runtime_and_sandbox()
+
+    def _inject_runtime_environment_update_if_needed(self, prompt_snapshot: SystemPromptSnapshotMessage) -> None:
+        """Append current runtime context when a loaded transcript has stale env data."""
+
+        if self.team_role != "teammate":
+            return
+        expected_mode = f"Permission mode: {self.permission_context.mode}"
+        expected_cwd = f"Working directory: {self.runtime_config.cwd}"
+        prompt = prompt_snapshot.prompt or ""
+        if expected_mode in prompt and expected_cwd in prompt:
+            return
+        for message in self.messages:
+            if not isinstance(message, UserMessage) or message.origin != "runtime-environment":
+                continue
+            text = text_from_blocks(message.content)
+            if expected_mode in text and expected_cwd in text:
+                return
+        update = UserMessage(
+            "Current teammate runtime context. This supersedes any stale environment "
+            "details loaded from an older transcript.\n\n"
+            + build_environment_context(
+                config=self.runtime_config,
+                registry=self.registry,
+                model_ref=self.model_ref,
+                capabilities=self._capabilities(),
+            ),
+            is_meta=True,
+            origin="runtime-environment",
+        )
+        self.messages.append(update)
+        self.transcript.append(update)
 
     @property
     def model(self) -> ResolvedModel:
@@ -228,18 +322,18 @@ class AgentSession:
 
         ToolRunner 不直接依赖 AgentSession，而是通过这个轻量对象拿 cwd、权限、任务、技能、MCP 等能力。
         """
+        self._refresh_runtime_and_sandbox()
         # 这里没有复制状态对象，而是把同一批状态引用传给工具。
         # 所以工具更新 read_file_state、plan_state 等状态时，AgentSession 能立刻看到。
         return ToolExecutionContext(
-            cwd=self.config.cwd,
-            workspace_roots=_dedupe_paths([*self.config.workspace_roots, self.config.project_state_dir]),
+            cwd=self.runtime_config.cwd,
+            workspace_roots=_dedupe_paths([*self.effective_workspace_roots, self.config.project_state_dir]),
             permission_context=self.permission_context,
             read_file_state=self.read_file_state,
             abort_event=self.abort_event,
             session_id=self.session_id,
             is_non_interactive_session=self.non_interactive,
             plan_state=self.plan_state,
-            task_store=self.task_store,
             plan_store=self.plan_store,
             skill_registry=self.skill_registry,
             mcp_manager=self.mcp_manager,
@@ -253,6 +347,73 @@ class AgentSession:
             sandbox_config=self.sandbox_config,
             hook_engine=self.hook_engine,
         )
+
+    def _configure_teammate_registry(self, teammate_agent_type: str | None) -> None:
+        if not self.team_name or self.team_role != "teammate":
+            return
+        team = self.team_manager.get_team(self.team_name)
+        member = None
+        backend_type = "in-process"
+        if team is not None:
+            member = team.get_member(self.session_id) or (team.get_member(self.teammate_name or "") if self.teammate_name else None)
+            if member is not None:
+                backend_type = member.backend_type or backend_type
+        definition = _runtime_teammate_definition(self, teammate_agent_type)
+        self.registry = build_teammate_tools(
+            build_default_registry(),
+            self.team_manager,
+            self.team_name,
+            self.session_id,
+            self.teammate_name or "",
+            backend_type=backend_type,
+            definition=definition,
+        )
+        self.runner.registry = self.registry
+
+    def _refresh_runtime_and_sandbox(self) -> None:
+        self.runtime_config = replace(
+            _config_with_runtime_paths(self.config, self.effective_cwd, self.effective_workspace_roots),
+            permission_context=self.permission_context,
+        )
+        extra_allow_write, extra_allow_read = _team_sandbox_paths(self)
+        self.sandbox_config = _init_sandbox_config(
+            config=self.runtime_config,
+            permission_context=self.permission_context,
+            extra_allow_write=extra_allow_write,
+            extra_allow_read=extra_allow_read,
+        )
+
+    def set_effective_cwd(
+        self,
+        cwd: Path,
+        *,
+        include_workspace_root: bool,
+        save_snapshot: bool = True,
+        announce: bool = False,
+    ) -> None:
+        """Update the cwd used by tools and prompts without mutating process cwd."""
+        previous_cwd = self.effective_cwd
+        resolved = cwd.expanduser().resolve(strict=False)
+        roots = [resolved] if include_workspace_root else list(self.base_workspace_roots)
+        self.effective_cwd = resolved
+        self.effective_workspace_roots = _dedupe_paths(roots)
+        self._refresh_runtime_and_sandbox()
+        if announce:
+            note = UserMessage(
+                (
+                    "<worktree-context>\n"
+                    f"Working directory is now: {self.effective_cwd}\n"
+                    f"Previous directory was: {previous_cwd}\n"
+                    "Use the current worktree path for file reads and edits.\n"
+                    "</worktree-context>"
+                ),
+                is_meta=True,
+                origin="worktree-context",
+            )
+            self.messages.append(note)
+            self.transcript.append(note)
+        if save_snapshot:
+            self._save_snapshot()
 
     async def start(self) -> None:
         """启动会话时的初始化动作。
@@ -312,22 +473,7 @@ class AgentSession:
                 pass
             finally:
                 self._memory_tasks.discard(task)
-        for agent_id, task in list(self._background_subagent_runs.items()):
-            if task.done():
-                continue
-            task.cancel()
-            try:
-                await asyncio.wait_for(asyncio.shield(task), timeout=1.0)
-            except (asyncio.CancelledError, asyncio.TimeoutError):
-                state = self.agent_task_store.read_state(agent_id)
-                if state and state.status in {"queued", "running"}:
-                    state.status = "cancelled"
-                    state.completed_at = time.time()
-                    state.stop_reason = "cancelled"
-                    self.agent_task_store.write_output(state.agent_id, "[Subagent cancelled]\n")
-                    self.agent_task_store.write_state(state)
-            finally:
-                self._background_subagent_runs.pop(agent_id, None)
+        await self.task_manager.cancel_all()
         try:
             await self.mcp_manager.close_all()
         except Exception:
@@ -358,9 +504,10 @@ class AgentSession:
         yield StatusEvent(session_id=self.session_id, status="turn_started", metadata={"max_steps": max_steps})
         self.approval_cache.clear()
         self.compact_state.turn_index += 1
-        user_msg = UserMessage(prompt)
-        self.messages.append(user_msg)
-        self._append_transcript(user_msg)
+        if prompt:
+            user_msg = UserMessage(prompt)
+            self.messages.append(user_msg)
+            self._append_transcript(user_msg)
         await self._run_hook_event(LifecycleEvent.TURN_START.value, message=prompt)
         assistant_text = ""
         tool_results: list[Any] = []
@@ -372,6 +519,7 @@ class AgentSession:
                 yield StatusEvent(session_id=self.session_id, status="model_request_started", metadata={"step": step})
                 self._collect_mcp_discovery_background()
                 self._inject_completed_subagent_notifications()
+                self._inject_team_notifications()
                 await self._run_hook_event(LifecycleEvent.PRE_SEND.value, message=prompt)
                 hook_prompt_messages = self.hook_engine.get_prompt_messages()
 
@@ -387,13 +535,11 @@ class AgentSession:
                     budgeted_messages,
                     ContextBuildDeps(
                         session_id=self.session_id,
-                        cwd=self.config.cwd,
+                        cwd=self.effective_cwd,
                         instruction_paths=self.config.instruction_paths,
                         tool_names=[tool.name for tool in self.registry.list_tools()],
                         permission_mode=self.permission_context.mode,
                         plan_mode_state=self.plan_state,
-                        task_store=self.task_store,
-                        task_list_id=self.task_list_id,
                         capabilities=self._capabilities(),
                         capability_index_sessions=self._capability_index_sessions,
                         hook_prompt_messages=hook_prompt_messages,
@@ -601,7 +747,7 @@ class AgentSession:
 
     async def run_subagent(
         self,
-        definition: AgentDefinition,
+        definition: AgentDef,
         prompt: str,
         *,
         model_ref: str | None = None,
@@ -610,240 +756,368 @@ class AgentSession:
         sidechain_transcript_path: Path | None = None,
         abort_event: threading.Event | None = None,
         initial_messages: list[MessageBase] | None = None,
-    ) -> AgentRunResult:
-        """创建一个子 AgentSession 并同步运行。
-
-        子代理复用父会话的部分状态，但拥有独立 transcript；结束后会把子代理写过的文件快照合并回父会话。
-        """
-        started = time.perf_counter()
-        agent_id = agent_id or new_id(f"subagent_{definition.name}")
-        sidechain_transcript_path = sidechain_transcript_path or self.agent_task_store.transcript_path(agent_id)
-        child_abort_event = abort_event or (threading.Event() if is_background else self.abort_event)
+    ) -> dict[str, Any]:
+        """Run a subagent in the foreground until it finishes or is adopted."""
         restore_parent_messages = None
         if not is_background and len(self.messages) == 2 and isinstance(self.messages[0], SystemPromptSnapshotMessage):
             second = self.messages[1]
             if isinstance(second, UserMessage) and second.is_meta and second.origin == "environment":
                 restore_parent_messages = [self.messages[0]]
 
-        # 子代理也是一个完整 AgentSession，只是它不保存主 session snapshot，
-        # 并使用 sidechain transcript，避免污染父会话的主 transcript。
+        running = await self.start_running_subagent(
+            definition,
+            prompt,
+            model_ref=model_ref,
+            agent_id=agent_id,
+            is_background=is_background,
+            sidechain_transcript_path=sidechain_transcript_path,
+            abort_event=abort_event,
+            initial_messages=initial_messages,
+        )
+        try:
+            return await self._consume_running_subagent_foreground(
+                running,
+                definition,
+                description=prompt.strip()[:120],
+            )
+        finally:
+            if restore_parent_messages is not None:
+                self.messages = restore_parent_messages
+
+    async def start_running_subagent(
+        self,
+        definition: AgentDef,
+        prompt: str,
+        *,
+        model_ref: str | None = None,
+        agent_id: str | None = None,
+        is_background: bool = False,
+        sidechain_transcript_path: Path | None = None,
+        abort_event: threading.Event | None = None,
+        initial_messages: list[MessageBase] | None = None,
+    ) -> RunningSubagent:
+        """Create one child session and one producer task for a subagent run."""
+        if definition.isolation == "worktree":
+            return await self._start_running_subagent_with_worktree(
+                definition,
+                prompt,
+                model_ref=model_ref,
+                agent_id=agent_id,
+                is_background=is_background,
+                sidechain_transcript_path=sidechain_transcript_path,
+                abort_event=abort_event,
+                initial_messages=initial_messages,
+            )
+
+        child_agent_id = agent_id or new_id(f"subagent_{definition.agent_type}")
+        transcript_path = sidechain_transcript_path or self.config.project_state_dir / "transcripts" / f"{child_agent_id}.jsonl"
+        child_abort_event = abort_event or (threading.Event() if is_background else self.abort_event)
         child = AgentSession(
             self.config,
-            session_id=agent_id,
-            model_ref=model_ref or definition.model or self.model_ref,
+            session_id=child_agent_id,
+            model_ref=_resolve_model_ref(model_ref, definition.model, self.model_ref),
             registry=resolve_agent_tools(self.registry, definition, is_background=is_background),
             non_interactive=True,
-            transcript_path=sidechain_transcript_path,
+            transcript_path=transcript_path,
             persist_snapshot=False,
             load_transcript=False,
             abort_event=child_abort_event,
             system_instruction=definition.system_prompt,
             is_main_thread=False,
         )
+        self._configure_child_subagent(child, definition)
+        if initial_messages is not None:
+            child.messages = initial_messages
+            child.transcript = Transcript(transcript_path)
+            for message in child.messages:
+                child.transcript.append(message)
+
+        return self._make_running_subagent(
+            definition,
+            prompt,
+            child=child,
+            agent_id=child_agent_id,
+            abort_event=child_abort_event,
+            sidechain_transcript_path=transcript_path,
+            run_prompt="" if initial_messages is not None else prompt,
+        )
+
+    async def _start_running_subagent_with_worktree(
+        self,
+        definition: AgentDef,
+        prompt: str,
+        *,
+        model_ref: str | None,
+        agent_id: str | None,
+        is_background: bool,
+        sidechain_transcript_path: Path | None,
+        abort_event: threading.Event | None,
+        initial_messages: list[MessageBase] | None,
+    ) -> RunningSubagent:
+        wt_name = generate_worktree_name()
+        wt = await self.worktree_manager.create(wt_name, "HEAD")
+        child_agent_id = agent_id or new_id(f"subagent_{definition.agent_type}")
+        worktree_notice = build_worktree_notice(str(self.effective_cwd), wt.path)
+        child_prompt = f"{worktree_notice}\n\n{prompt}"
+        transcript_path = sidechain_transcript_path or self.config.project_state_dir / "transcripts" / f"{child_agent_id}.jsonl"
+
+        child_config = _config_with_runtime_paths(self.config, Path(wt.path), [Path(wt.path)])
+        child_abort_event = abort_event or (threading.Event() if is_background else self.abort_event)
+        child = AgentSession(
+            child_config,
+            session_id=child_agent_id,
+            model_ref=_resolve_model_ref(model_ref, definition.model, self.model_ref),
+            registry=resolve_agent_tools(self.registry, definition, is_background=is_background),
+            non_interactive=True,
+            transcript_path=transcript_path,
+            persist_snapshot=False,
+            load_transcript=False,
+            abort_event=child_abort_event,
+            system_instruction=definition.system_prompt,
+            is_main_thread=False,
+        )
+        child.worktree_manager = self.worktree_manager
+        child.set_effective_cwd(Path(wt.path), include_workspace_root=True, save_snapshot=False)
+        self._configure_child_subagent(child, definition)
+        if initial_messages is not None:
+            child.messages = [*initial_messages, UserMessage(worktree_notice, is_meta=True, origin="worktree")]
+            child.transcript = Transcript(transcript_path)
+            for message in child.messages:
+                child.transcript.append(message)
+
+        async def transform_turn_completed(event: TurnCompleted) -> TurnCompleted:
+            cleanup = await self.worktree_manager.auto_cleanup(wt_name, wt.head_commit)
+            if cleanup.kept:
+                assistant_text = (
+                    event.assistant_text.rstrip()
+                    + f"\n\n[Worktree kept at {cleanup.path} on branch {cleanup.branch}]"
+                ).lstrip()
+                return replace(event, assistant_text=assistant_text)
+            return event
+
+        async def cleanup_on_error() -> None:
+            await self.worktree_manager.auto_cleanup(wt_name, wt.head_commit)
+
+        return self._make_running_subagent(
+            definition,
+            prompt,
+            child=child,
+            agent_id=child_agent_id,
+            abort_event=child_abort_event,
+            sidechain_transcript_path=transcript_path,
+            run_prompt=child_prompt if initial_messages is None else "",
+            transform_turn_completed=transform_turn_completed,
+            cleanup_on_error=cleanup_on_error,
+        )
+
+    def _configure_child_subagent(self, child: "AgentSession", definition: AgentDef) -> None:
         child.permission_context.mode = _resolve_subagent_permission_mode(self.permission_context.mode, definition)
         child.task_list_id = self.task_list_id
-        child.task_store = self.task_store
         child.plan_store = self.plan_store
         child.skill_registry = self.skill_registry
         child.mcp_manager = self.mcp_manager
         child._capability_index_sessions = self._capability_index_sessions
         child.read_file_state = self.read_file_state.clone()
-        if initial_messages is not None:
-            child.messages = initial_messages
-            child.transcript = Transcript(sidechain_transcript_path)
-            for message in child.messages:
-                child.transcript.append(message)
 
-        stop_reason = None
-        try:
-            assistant_text = ""
-            tool_use_count = 0
-            child_prompt = "" if initial_messages is not None else prompt
-            async for event in child.run_turn_stream(child_prompt, max_steps=definition.max_turns):
-                if isinstance(event, ToolCompleted):
-                    tool_use_count += 1
-                elif isinstance(event, TurnCompleted):
-                    assistant_text = event.assistant_text
-                    stop_reason = event.stop_reason
-            run_result = AgentRunResult(
-                agent_id=agent_id,
-                agent_type=definition.name,
-                content=assistant_text,
-                total_tool_use_count=tool_use_count,
-                total_duration_ms=int((time.perf_counter() - started) * 1000),
-                total_tokens=_total_tokens(child.messages),
-                stop_reason=stop_reason,
-                sidechain_transcript_path=str(sidechain_transcript_path),
-            )
-            self._merge_child_written_snapshots(child)
-            return run_result
-        except asyncio.CancelledError:
-            stop_reason = "cancelled"
-            raise
-        except Exception as exc:
-            stop_reason = "error"
-            raise
-        finally:
-            if restore_parent_messages is not None:
-                self.messages = restore_parent_messages
-
-    def start_background_subagent(
+    def _make_running_subagent(
         self,
-        definition: AgentDefinition,
+        definition: AgentDef,
+        prompt: str,
+        *,
+        child: "AgentSession",
+        agent_id: str,
+        abort_event: threading.Event,
+        sidechain_transcript_path: Path,
+        run_prompt: str,
+        transform_turn_completed: Any | None = None,
+        cleanup_on_error: Any | None = None,
+    ) -> RunningSubagent:
+        running = RunningSubagent(
+            agent_id=agent_id,
+            agent_type=definition.agent_type,
+            agent=child,
+            prompt=prompt,
+            events=asyncio.Queue(),
+            producer_task=None,
+            abort_event=abort_event,
+            sidechain_transcript_path=sidechain_transcript_path,
+        )
+
+        async def produce() -> None:
+            try:
+                async for event in child.run_turn_stream(run_prompt, max_steps=definition.max_turns):
+                    if isinstance(event, ToolCompleted):
+                        running.tool_use_count += 1
+                    elif isinstance(event, StreamEvent):
+                        running.partial_text += event.text
+                    elif isinstance(event, TurnCompleted):
+                        if transform_turn_completed is not None:
+                            event = await transform_turn_completed(event)
+                        running.partial_text = event.assistant_text
+                        running.stop_reason = event.stop_reason
+                    await running.events.put(event)
+                self._merge_child_written_snapshots(child)
+            except asyncio.CancelledError:
+                running.stop_reason = "cancelled"
+                if cleanup_on_error is not None:
+                    await cleanup_on_error()
+                raise
+            except BaseException as exc:
+                running.exception = exc
+                running.stop_reason = "error"
+                if cleanup_on_error is not None:
+                    await cleanup_on_error()
+            finally:
+                await running.events.put(RUNNING_SUBAGENT_DONE)
+
+        running.producer_task = asyncio.create_task(produce())
+        return running
+
+    async def _consume_running_subagent_foreground(
+        self,
+        running: RunningSubagent,
+        definition: AgentDef,
+        *,
+        description: str,
+    ) -> dict[str, Any]:
+        timeout = float(getattr(self, "subagent_auto_background_after_seconds", AUTO_BACKGROUND_AFTER_SECONDS))
+        deadline = time.monotonic() + timeout if timeout > 0 else None
+        try:
+            while True:
+                try:
+                    if deadline is None:
+                        item = await running.events.get()
+                    else:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            return self._adopt_running_subagent(running, definition, description)
+                        item = await asyncio.wait_for(running.events.get(), timeout=remaining)
+                except asyncio.TimeoutError:
+                    return self._adopt_running_subagent(running, definition, description)
+
+                if item is RUNNING_SUBAGENT_DONE:
+                    break
+            if running.producer_task is not None:
+                await running.producer_task
+            if running.exception is not None:
+                raise running.exception
+            return {
+                "agent_id": running.agent_id,
+                "agent_type": running.agent_type,
+                "content": running.partial_text,
+                "total_tool_use_count": running.tool_use_count,
+                "total_duration_ms": int((time.perf_counter() - running.started_at) * 1000),
+                "total_tokens": _total_tokens(running.agent.messages),
+                "stop_reason": running.stop_reason,
+                "sidechain_transcript_path": str(running.sidechain_transcript_path),
+            }
+        except asyncio.CancelledError:
+            if running.producer_task is not None and not running.producer_task.done():
+                return self._adopt_running_subagent(running, definition, description)
+            raise
+
+    def _adopt_running_subagent(
+        self,
+        running: RunningSubagent,
+        definition: AgentDef,
+        description: str,
+    ) -> dict[str, Any]:
+        self._switch_running_subagent_to_background_tools(running, definition)
+        task_id = self.task_manager.adopt_running(
+            running,
+            name=description or definition.agent_type,
+            partial_result=running.partial_text,
+        )
+        return {
+            "status": "async_launched",
+            "agent_id": task_id,
+            "subagent_id": running.agent_id,
+            "agent_type": running.agent_type,
+            "content": running.partial_text,
+            "total_tool_use_count": running.tool_use_count,
+            "total_duration_ms": int((time.perf_counter() - running.started_at) * 1000),
+            "total_tokens": _total_tokens(running.agent.messages),
+            "stop_reason": running.stop_reason,
+            "sidechain_transcript_path": str(running.sidechain_transcript_path),
+            "transcript_path": str(running.sidechain_transcript_path),
+        }
+
+    def _switch_running_subagent_to_background_tools(
+        self,
+        running: RunningSubagent,
+        definition: AgentDef,
+    ) -> None:
+        registry = resolve_agent_tools(self.registry, definition, is_background=True)
+        running.agent.registry = registry
+        running.agent.runner.registry = registry
+
+    async def start_background_subagent(
+        self,
+        definition: AgentDef,
         prompt: str,
         *,
         description: str,
         model_ref: str | None = None,
         initial_messages: list[MessageBase] | None = None,
-    ) -> AgentTaskState:
-        """启动后台子代理并立即返回任务状态。
+    ) -> dict[str, Any]:
+        """启动后台子代理并立即返回任务 ID。
 
-        真正的子代理运行被包装成 asyncio task，结果会写入 AgentTaskStore。
+        真正的子代理运行由 TaskManager 异步管理。
         """
-        agent_id = new_id(f"subagent_{definition.name}")
-        state = self.agent_task_store.create(
-            agent_id=agent_id,
-            agent_type=definition.name,
-            description=description,
-            prompt=prompt,
-            parent_session_id=self.session_id,
+        running = await self.start_running_subagent(
+            definition,
+            prompt,
+            model_ref=model_ref,
+            is_background=True,
+            abort_event=threading.Event(),
+            initial_messages=initial_messages,
         )
-        task = asyncio.create_task(
-            self._run_background_subagent(
-                state,
-                definition,
-                prompt,
-                model_ref=model_ref,
-                initial_messages=initial_messages,
-            )
-        )
-        self._background_subagent_runs[agent_id] = task
-        task.add_done_callback(lambda _task, _agent_id=agent_id: self._background_subagent_runs.pop(_agent_id, None))
-        return state
+        task_id = self.task_manager.launch_running(running, name=description)
+        return {
+            "status": "async_launched",
+            "agent_id": task_id,
+            "subagent_id": running.agent_id,
+            "agent_type": running.agent_type,
+            "description": description,
+            "prompt": prompt,
+            "output_file": str(running.sidechain_transcript_path),
+            "transcript_path": str(running.sidechain_transcript_path),
+        }
 
-    async def _run_background_subagent(
-        self,
-        state: AgentTaskState,
-        definition: AgentDefinition,
-        prompt: str,
-        *,
-        model_ref: str | None = None,
-        initial_messages: list[MessageBase] | None = None,
-    ) -> None:
-        """后台子代理 task 的执行体。
-
-        它负责把任务状态从 queued 改成 running/completed/failed/cancelled，并持久化输出文件。
-        """
-        started = time.perf_counter()
-
-        # 后台任务启动后先落盘 running 状态；即使进程随后崩溃，用户也能看到它曾经开始过。
-        state.status = "running"
-        state.started_at = time.time()
-        self.agent_task_store.write_state(state)
-        try:
-            # 后台子代理拥有独立 abort_event，不会被父会话当前前台 turn 的取消信号误伤。
-            result = await self.run_subagent(
-                definition,
-                prompt,
-                model_ref=model_ref,
-                agent_id=state.agent_id,
-                is_background=True,
-                sidechain_transcript_path=Path(state.sidechain_transcript_path),
-                abort_event=threading.Event(),
-                initial_messages=initial_messages,
-            )
-            if result.stop_reason == "cancelled":
-                state.status = "cancelled"
-                state.completed_at = time.time()
-                state.duration_ms = result.total_duration_ms
-                state.total_tool_use_count = result.total_tool_use_count
-                state.total_tokens = result.total_tokens
-                state.stop_reason = "cancelled"
-                state.result = result_to_dict(result)
-                self.agent_task_store.write_output(state.agent_id, "[Subagent cancelled]\n")
-                return
-
-            # 正常完成后，把统计信息和结构化结果都写回 state，再单独写一份人类可读输出。
-            state.status = "completed"
-            state.completed_at = time.time()
-            state.duration_ms = result.total_duration_ms
-            state.total_tool_use_count = result.total_tool_use_count
-            state.total_tokens = result.total_tokens
-            state.stop_reason = result.stop_reason
-            state.result = result_to_dict(result)
-            self.agent_task_store.write_output(state.agent_id, render_agent_result(result))
-        except asyncio.CancelledError:
-            # CancelledError 不是普通 Exception 分支，必须单独捕获，
-            # 否则 finally 会写状态，但输出文件不会说明用户取消了任务。
-            state.status = "cancelled"
-            state.completed_at = time.time()
-            state.duration_ms = int((time.perf_counter() - started) * 1000)
-            state.stop_reason = "cancelled"
-            self.agent_task_store.write_output(state.agent_id, "[Subagent cancelled]\n")
-        except Exception as exc:
-            # 后台任务失败时不能把异常抛到前台；记录 failed 状态和错误文本即可。
-            state.status = "failed"
-            state.completed_at = time.time()
-            state.duration_ms = int((time.perf_counter() - started) * 1000)
-            state.error = str(exc).strip() or exc.__class__.__name__
-            state.stop_reason = "error"
-            self.agent_task_store.write_output(state.agent_id, f"[Subagent failed]\n{state.error}\n")
-        finally:
-            # finally 保证 running/completed/failed/cancelled 的最终状态都会落盘。
-            self.agent_task_store.write_state(state)
-            try:
-                self._completed_subagent_notifications.put_nowait(state.agent_id)
-            except Exception:
-                pass
-
-    async def cancel_background_subagent(self, agent_id: str) -> dict[str, Any]:
-        """尝试取消仍在运行的后台子代理。
-
-        如果 asyncio task 还活着就 cancel；如果只剩历史状态，就返回 not_running。
-        """
-        task = self._background_subagent_runs.get(agent_id)
-        state = self.agent_task_store.read_state(agent_id)
-        if task and not task.done():
-            task.cancel()
-            cancelled_before_runner = False
-            try:
-                # shield 防止 wait_for 超时时继续取消 task；我们只是等它最多 1 秒写好状态。
-                await asyncio.wait_for(asyncio.shield(task), timeout=1.0)
-            except asyncio.CancelledError:
-                cancelled_before_runner = True
-            except asyncio.TimeoutError:
-                pass
-            latest = self.agent_task_store.read_state(agent_id) or state
-            if cancelled_before_runner and latest and latest.status != "cancelled":
-                # 如果任务在进入 _run_background_subagent 前就被取消，那里来不及写 cancelled；
-                # 这里补一次状态，避免用户看到任务永远停在 queued/running。
-                latest.status = "cancelled"
-                latest.completed_at = time.time()
-                latest.stop_reason = "cancelled"
-                self.agent_task_store.write_output(latest.agent_id, "[Subagent cancelled]\n")
-                self.agent_task_store.write_state(latest)
-            return {"status": "cancelled" if latest and latest.status == "cancelled" else "cancelling", "task": latest}
-        if state:
-            return {"status": "not_running", "task": state}
-        raise RuntimeError(f"Unknown background subAgent task: {agent_id}")
 
     def _inject_completed_subagent_notifications(self) -> None:
-        """Inject completed background SubAgent results into the main conversation."""
         injected = False
-        while True:
-            try:
-                agent_id = self._completed_subagent_notifications.get_nowait()
-            except asyncio.QueueEmpty:
-                break
-            state = self.agent_task_store.read_state(agent_id)
-            if state is None:
-                continue
-            output, truncated = self.agent_task_store.read_output(agent_id, max_chars=5000)
-            notification = _format_task_notification(state, output, truncated=truncated)
+        for task in self.task_manager.poll_completed():
+            notification = format_task_notification(task)
             message = UserMessage(notification, is_meta=True, origin="task-notification")
             self.messages.append(message)
             self.transcript.append(message)
             injected = True
+        if injected:
+            self._save_snapshot()
+
+    def _inject_team_notifications(self) -> None:
+        injected = False
+        if self.team_role == "lead":
+            for notification in self.team_manager.drain_lead_mailbox():
+                message = UserMessage(notification, is_meta=True, origin="team-notification")
+                self.messages.append(message)
+                self.transcript.append(message)
+                injected = True
+        elif self.team_name and self.teammate_name:
+            mailbox = self.team_manager.get_mailbox(self.team_name)
+            if mailbox:
+                msgs = mailbox.consume(self.session_id)
+                if msgs:
+                    parts = [f'<team-notification team="{self.team_name}">']
+                    for m in msgs:
+                        parts.append(f"from={m.from_agent}: {m.content}")
+                    parts.append("</team-notification>")
+                    notification = "\n".join(parts)
+                    message = UserMessage(notification, is_meta=True, origin="team-mailbox")
+                    self.messages.append(message)
+                    self.transcript.append(message)
+                    injected = True
         if injected:
             self._save_snapshot()
 
@@ -970,13 +1244,13 @@ class AgentSession:
         tool_names = self.register_skill_directory_tools(skill.name)
         if skill.mode == "inline":
             return {"status": "activated", "name": skill.name, "mode": skill.mode, "tools_registered": tool_names}
-        definition = AgentDefinition(
-            name=f"skill-{skill.name}",
-            description=skill.description,
+        definition = AgentDef(
+            agent_type=f"skill-{skill.name}",
+            when_to_use=skill.description,
             system_prompt="You are a focused skill executor. Complete the requested skill and return concise results.",
-            tools=skill.allowed_tools or None,
-            model=skill.model,
-            permission_mode=None,
+            tools=skill.allowed_tools or [],
+            model=skill.model or "inherit",
+            permission_mode="default",
             max_turns=50,
         )
         child_prompt = self._skill_fork_prompt(skill, prompt)
@@ -986,9 +1260,9 @@ class AgentSession:
             "name": skill.name,
             "mode": skill.mode,
             "tools_registered": tool_names,
-            "result": result.content,
-            "agent_type": result.agent_type,
-            "stop_reason": result.stop_reason,
+            "result": result["content"],
+            "agent_type": result["agent_type"],
+            "stop_reason": result["stop_reason"],
         }
 
     def record_last_verification(self, *, command: str, exit_code: int | None) -> None:
@@ -1150,7 +1424,7 @@ class AgentSession:
             self.config.project_state_dir,
             SessionSnapshot(
                 session_id=self.session_id,
-                cwd=str(self.config.cwd),
+                cwd=str(self.effective_cwd),
                 repo_root=str(self.config.repo_root),
                 model=self.model_ref,
                 permission_mode=self.permission_context.mode,
@@ -1166,6 +1440,9 @@ class AgentSession:
                 compact_turn_index=self.compact_state.turn_index,
                 tool_budget_seen_ids=sorted(self.tool_budget_state.seen_ids),
                 tool_budget_replacements=dict(self.tool_budget_state.replacements),
+                team_name=self.team_name,
+                teammate_name=self.teammate_name,
+                team_role=self.team_role,
             ),
         )
 
@@ -1183,6 +1460,43 @@ class AgentSession:
             message = UserMessage("\n".join(parts), is_meta=True, origin="active_skills")
             self.messages.append(message)
             self._active_skill_message_uuid = message.uuid
+        if save_snapshot:
+            self._save_snapshot()
+
+    def _inject_team_workflow_reminder(self, *, save_snapshot: bool = True) -> None:
+        self.messages = [
+            msg
+            for msg in self.messages
+            if not (isinstance(msg, UserMessage) and msg.is_meta and msg.origin == "team-workflow")
+        ]
+        if self.team_name and self.team_role == "lead":
+            message = UserMessage(
+                (
+                    "<team-workflow>\n"
+                    f"You are the lead of AgentTeam '{self.team_name}'.\n"
+                    "Spawn teammates with Agent using both team_name and name.\n"
+                    "Agent without team_name is a one-shot subAgent, not a teammate.\n"
+                    "Coordinate teammates with SendMessage and <team-notification> reminders.\n"
+                    "Teammates may go idle after a turn; wake them with SendMessage.\n"
+                    "Teammates deliver through their own worktrees and may commit there when appropriate; the final staging and commit in the lead workspace belong to the user.\n"
+                    "As lead, integrate only: do not run `git add`, `git commit`, `git config`, or `git push` in the lead workspace.\n"
+                    "When a teammate reports a worktree, inspect the reported worktree_path first and check `git status --short`, `git branch --show-current`, and `git log --oneline --decorate -n 5` before integrating anything.\n"
+                    "Prefer git-based integration: if the teammate produced a usable branch or commit, use `git merge --no-commit` or `git cherry-pick --no-commit`/`git cherry-pick -n` before considering any file copy.\n"
+                    "Do not copy files from a teammate worktree until you have confirmed there is no usable branch or commit to integrate.\n"
+                    "If expected deliverables do not appear in git status, check `git status --ignored=matching` or `git check-ignore -v`.\n"
+                    "If an ignored deliverable should be versioned, ask the teammate to commit it from their own worktree or copy the actual teammate file into the lead workspace and leave it unstaged for the user.\n"
+                    "Only fall back to file copies for ignored or uncommitted deliverables, or for outputs that clearly should not enter git history.\n"
+                    "Do not rebuild missing teammate deliverables directly in the lead workspace because a report was incomplete; integrate only from the teammate's actual worktree files or commit.\n"
+                    "If a teammate reports that `git status` failed because git metadata was not visible, treat that as a sandbox or worktree visibility problem and account for it explicitly.\n"
+                    "Do not use TaskOutput or TaskStop for teammates; those tools only manage background subAgents.\n"
+                    "Do not use shell sleep loops, transcript tailing, tmux/ps polling, or manual mailbox checks as the primary control flow.\n"
+                    "Assign work using repo-relative paths inside each teammate's worktree. Avoid absolute paths from the lead workspace.\n"
+                    "</team-workflow>"
+                ),
+                is_meta=True,
+                origin="team-workflow",
+            )
+            self.messages.append(message)
         if save_snapshot:
             self._save_snapshot()
 
@@ -1277,6 +1591,83 @@ def _dedupe_paths(paths: list[Path]) -> list[Path]:
     return out
 
 
+def _config_with_runtime_paths(config: RuntimeConfig, cwd: Path, workspace_roots: list[Path]) -> RuntimeConfig:
+    return replace(config, cwd=cwd, workspace_roots=_dedupe_paths(workspace_roots))
+
+
+def _team_sandbox_paths(session: AgentSession) -> tuple[list[Path], list[Path]]:
+    extra_write, extra_read = _linked_git_metadata_sandbox_paths(getattr(session, "effective_cwd", Path(session.config.cwd)))
+
+    if getattr(session, "team_role", None) != "lead" or not getattr(session, "team_name", None):
+        return extra_write, extra_read
+
+    repo_root = getattr(session.config, "repo_root", None)
+    if repo_root is None:
+        return extra_write, extra_read
+
+    read_roots: list[Path] = [session.config.project_state_dir / "worktrees", *extra_read]
+    team_manager = getattr(session, "team_manager", None)
+    if team_manager is not None:
+        team = team_manager.get_team(session.team_name)
+        if team is not None:
+            for member in team.members:
+                if member.worktree_path:
+                    read_roots.append(Path(member.worktree_path))
+
+    write_roots = [Path(repo_root), *extra_write]
+    return _dedupe_paths(write_roots), _dedupe_paths(read_roots)
+
+
+def _linked_git_metadata_sandbox_paths(cwd: Path) -> tuple[list[Path], list[Path]]:
+    gitdir, commondir = _resolve_linked_git_metadata_paths(cwd)
+    if gitdir is None:
+        return [], []
+
+    read_roots = [gitdir]
+    if commondir is not None:
+        read_roots.append(commondir)
+    return [gitdir], _dedupe_paths(read_roots)
+
+
+def _resolve_linked_git_metadata_paths(cwd: Path) -> tuple[Path | None, Path | None]:
+    git_file = cwd / ".git"
+    try:
+        if not git_file.is_file():
+            return None, None
+        content = git_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None, None
+
+    if not content.startswith("gitdir:"):
+        return None, None
+
+    gitdir_text = content.split(":", 1)[1].strip()
+    if not gitdir_text:
+        return None, None
+
+    gitdir = Path(gitdir_text)
+    if not gitdir.is_absolute():
+        gitdir = (cwd / gitdir).resolve(strict=False)
+    else:
+        gitdir = gitdir.resolve(strict=False)
+
+    commondir = gitdir
+    commondir_file = gitdir / "commondir"
+    try:
+        if commondir_file.exists():
+            commondir_text = commondir_file.read_text(encoding="utf-8").strip()
+            if commondir_text:
+                commondir_path = Path(commondir_text)
+                if commondir_path.is_absolute():
+                    commondir = commondir_path.resolve(strict=False)
+                else:
+                    commondir = (gitdir / commondir_path).resolve(strict=False)
+    except OSError:
+        commondir = gitdir
+
+    return gitdir, commondir
+
+
 def _total_tokens(messages: list[MessageBase]) -> int:
     """从 AssistantMessage.usage 中累加 token 数，用于子代理结果统计。"""
     total = 0
@@ -1289,33 +1680,30 @@ def _total_tokens(messages: list[MessageBase]) -> int:
     return total
 
 
-def _resolve_subagent_permission_mode(parent_mode: str, definition: AgentDefinition) -> str:
+def _resolve_subagent_permission_mode(parent_mode: str, definition: AgentDef) -> str:
     """决定子代理继承或覆盖哪种权限模式。
 
     父会话如果已经放宽权限，子代理也继承；否则使用子代理定义中的 permission_mode。
     """
-    if parent_mode in {"bypassPermissions", "acceptEdits"}:
+    if parent_mode in {"bypassPermissions", "acceptEdits", "auto"}:
         return parent_mode
-    return definition.permission_mode or parent_mode
+    return definition.permission_mode if definition.permission_mode != "default" else "auto"
 
 
-def _format_task_notification(state: AgentTaskState, output: str, *, truncated: bool) -> str:
-    elapsed = ""
-    if state.started_at and state.completed_at:
-        seconds = max(0.0, state.completed_at - state.started_at)
-        elapsed = f"{seconds / 60:.1f}m" if seconds >= 60 else f"{seconds:.1f}s"
-    suffix = "\n... (truncated)" if truncated else ""
-    return (
-        "<task-notification>\n"
-        f"Task ID: {state.agent_id}\n"
-        f"Agent: {state.description or state.agent_type}\n"
-        f"Type: {state.agent_type}\n"
-        f"Status: {state.status}\n"
-        f"Elapsed: {elapsed}\n"
-        f"Tool uses: {state.total_tool_use_count}\n"
-        f"Tokens: {state.total_tokens}\n"
-        f"Result:\n{output}{suffix}\n"
-        "</task-notification>"
+def _runtime_teammate_definition(session: AgentSession, teammate_agent_type: str | None) -> AgentDef:
+    if teammate_agent_type:
+        definition = session.agent_loader.get(teammate_agent_type)
+        if definition is not None:
+            return definition
+    return AgentDef(
+        agent_type=teammate_agent_type or "fork",
+        when_to_use="Runtime teammate definition",
+        system_prompt=getattr(session, "system_prompt", ""),
+        disallowed_tools=[],
+        model="inherit",
+        permission_mode=session.permission_context.mode,
+        max_turns=session.team_max_turns,
+        source="fork",
     )
 
 
@@ -1328,6 +1716,8 @@ def _init_sandbox_config(
     *,
     config: RuntimeConfig,
     permission_context: ToolPermissionContext,
+    extra_allow_write: list[Path] | None = None,
+    extra_allow_read: list[Path] | None = None,
 ) -> Any | None:
     """Derive effective sandbox config from permission rules. Returns None if disabled."""
     if config.sandbox_config is None:
@@ -1363,4 +1753,6 @@ def _init_sandbox_config(
         agent_roots=config.agent_roots,
         bigcode_home=config.bigcode_home,
         temp_dir=tempfile.gettempdir(),
+        extra_allow_write=extra_allow_write or [],
+        extra_allow_read=extra_allow_read or [],
     )

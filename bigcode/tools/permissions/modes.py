@@ -49,6 +49,49 @@ _MODE_MATRIX: dict[tuple[str, str], str] = {
     ("plan", "mcp"):      "ask",
     ("plan", "skill"):    "allow",
     ("plan", "state"):    "allow",
+
+    # -- dontAsk --
+    # Keep the same default policy shape as "default"; the permission pipeline
+    # converts ordinary ask/passthrough into allow-without-prompt for dontAsk sessions.
+    ("dontAsk", "read"):     "allow",
+    ("dontAsk", "write"):    "ask",
+    ("dontAsk", "edit"):     "ask",
+    ("dontAsk", "delete"):   "ask",
+    ("dontAsk", "bash"):     "ask",
+    ("dontAsk", "network"):  "ask",
+    ("dontAsk", "agent"):    "ask",
+    ("dontAsk", "mcp"):      "ask",
+    ("dontAsk", "skill"):    "allow",
+    ("dontAsk", "state"):    "allow",
+
+    # -- bypassPermissions --
+    # Preserve the same base classification as "default"; the pipeline layer
+    # upgrades ordinary ask results to allow after safety/rule checks.
+    ("bypassPermissions", "read"):     "allow",
+    ("bypassPermissions", "write"):    "ask",
+    ("bypassPermissions", "edit"):     "ask",
+    ("bypassPermissions", "delete"):   "ask",
+    ("bypassPermissions", "bash"):     "ask",
+    ("bypassPermissions", "network"):  "ask",
+    ("bypassPermissions", "agent"):    "ask",
+    ("bypassPermissions", "mcp"):      "ask",
+    ("bypassPermissions", "skill"):    "allow",
+    ("bypassPermissions", "state"):    "allow",
+
+    # -- auto --
+    # This mode is normally handled at the top of decide_permission(), where it
+    # converts every permission decision to allow. The matrix entries keep
+    # direct generic-default callers from treating the mode as unknown.
+    ("auto", "read"):     "allow",
+    ("auto", "write"):    "allow",
+    ("auto", "edit"):     "allow",
+    ("auto", "delete"):   "allow",
+    ("auto", "bash"):     "allow",
+    ("auto", "network"):  "allow",
+    ("auto", "agent"):    "allow",
+    ("auto", "mcp"):      "allow",
+    ("auto", "skill"):    "allow",
+    ("auto", "state"):    "allow",
 }
 
 

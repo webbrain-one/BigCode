@@ -192,15 +192,11 @@ def build_default_registry() -> ToolRegistry:
     from .read.Read import ReadTool
     from .skills.SkillLoad import SkillLoadTool
     from .skills.SkillResourceRead import SkillResourceReadTool
-    from .subagents.Agent import AgentTool
-    from .subagents.TaskOutput import TaskOutputTool
-    from .subagents.TaskStop import TaskStopTool
-    from .tasks.TaskBlock import TaskBlockTool
-    from .tasks.TaskClaim import TaskClaimTool
-    from .tasks.TaskCreate import TaskCreateTool
-    from .tasks.TaskGet import TaskGetTool
-    from .tasks.TaskList import TaskListTool
-    from .tasks.TaskUpdate import TaskUpdateTool
+    from .agent_tool import AgentTool
+    from .team_create import TeamCreateTool
+    from .team_delete import TeamDeleteTool
+    from .enter_worktree import EnterWorktreeTool
+    from .exit_worktree import ExitWorktreeTool
     from .tool_search.Tool_Search import ToolSearchTool
     from .web_fetch.WebFetch import WebFetchTool
     from .web_search.WebSearch import WebSearchTool
@@ -217,15 +213,14 @@ def build_default_registry() -> ToolRegistry:
         GlobTool(),
         GrepTool(),
         BashTool(),
+        AgentTool(),
+        TeamCreateTool(),
+        TeamDeleteTool(),
         ToolSearchTool(),
         WebFetchTool(),
         WebSearchTool(),
-        TaskCreateTool(),
-        TaskUpdateTool(),
-        TaskListTool(),
-        TaskGetTool(),
-        TaskClaimTool(),
-        TaskBlockTool(),
+        EnterWorktreeTool(),
+        ExitWorktreeTool(),
         EnterPlanModeTool(),
         PlanShowTool(),
         ExitPlanModeTool(),
@@ -233,9 +228,6 @@ def build_default_registry() -> ToolRegistry:
         SkillLoadTool(),
         SkillResourceReadTool(),
         McpTool(),
-        AgentTool(),
-        TaskOutputTool(),
-        TaskStopTool(),
     ]:
         registry.register(tool)
     return registry

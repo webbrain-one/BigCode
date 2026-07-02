@@ -72,8 +72,6 @@ def check_hard_deny(target: PermissionTarget, ctx: ToolExecutionContext) -> str 
         except Exception as exc:
             return f"Path could not be resolved safely: {exc}"
         if target.category in {"write", "edit", "delete"}:
-            if _is_under_bigcode_dir(resolved):
-                return "Writing to .bigcode directory is denied."
             for prefix in SYSTEM_DENY_PREFIXES:
                 if _is_relative_to(resolved, prefix):
                     return f"Writes to system path {prefix} are denied."
@@ -99,10 +97,60 @@ def check_hard_deny(target: PermissionTarget, ctx: ToolExecutionContext) -> str 
 # Safety check (hard deny + bash classification)
 # ---------------------------------------------------------------------------
 
+_LEAD_FORBIDDEN_GIT_SUBCOMMANDS = {"add", "commit", "config", "push"}
+_GIT_OPTIONS_WITH_VALUE = {
+    "-C",
+    "-c",
+    "--git-dir",
+    "--work-tree",
+    "--namespace",
+    "--exec-path",
+    "--super-prefix",
+}
+
+
+def check_team_lead_git_boundary(target: PermissionTarget, ctx: ToolExecutionContext) -> PermissionDecision | None:
+    """Enforce team lead's integrate-only git boundary for Bash commands."""
+
+    if target.tool_name != "Bash" or not target.command:
+        return None
+
+    session = getattr(ctx, "agent_session", None)
+    if getattr(session, "team_role", None) != "lead" or not getattr(session, "team_name", None):
+        return None
+
+    git_invocations = _git_invocations(target.command)
+    for parts in git_invocations:
+        subcommand = _git_subcommand(parts)
+        if subcommand in _LEAD_FORBIDDEN_GIT_SUBCOMMANDS:
+            return PermissionDecision(
+                "deny",
+                message=(
+                    "Team leads may only integrate teammate worktrees; "
+                    "`git add`, `git commit`, `git config`, and `git push` are reserved for the user."
+                ),
+                reason="team-lead-git-boundary",
+                decision_reason={"type": "safetyCheck"},
+            )
+
+    if len(git_invocations) == 1 and _is_allowed_no_commit_git_integration(git_invocations[0]):
+        return PermissionDecision(
+            "allow",
+            message="Team lead no-commit git integration allowed.",
+            updated_input=target.raw,
+            decision_reason={"type": "mode"},
+        )
+
+    return None
+
 def check_safety_for_target(
     target: PermissionTarget, ctx: ToolExecutionContext
 ) -> PermissionDecision | None:
     """执行不能被配置或 bypass 绕过的输入级安全检查。"""
+
+    decision = check_team_lead_git_boundary(target, ctx)
+    if decision is not None:
+        return decision
 
     message = check_hard_deny(target, ctx)
     if message:
@@ -123,6 +171,85 @@ def check_safety_for_target(
                 reason="bash-unknown", decision_reason={"type": "safetyCheck"},
             )
     return None
+
+
+def _git_invocations(command: str) -> list[list[str]]:
+    """Return simple git command argv lists split on shell control operators."""
+
+    invocations: list[list[str]] = []
+    for segment in re.split(r"(?:&&|\|\||;|\|)", command):
+        segment = segment.strip()
+        if not segment:
+            continue
+        try:
+            parts = shlex.split(segment)
+        except ValueError:
+            continue
+        if _git_executable_index(parts) is not None:
+            invocations.append(parts)
+    return invocations
+
+
+def _git_executable_index(parts: list[str]) -> int | None:
+    index = 0
+    while index < len(parts) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", parts[index]):
+        index += 1
+    if index < len(parts) and Path(parts[index]).name == "git":
+        return index
+    return None
+
+
+def _git_subcommand(parts: list[str]) -> str | None:
+    index = _git_executable_index(parts)
+    if index is None:
+        return None
+    index += 1
+    while index < len(parts):
+        part = parts[index]
+        if part == "--":
+            return None
+        if part in _GIT_OPTIONS_WITH_VALUE:
+            index += 2
+            continue
+        if any(part.startswith(option + "=") for option in _GIT_OPTIONS_WITH_VALUE if option.startswith("--")):
+            index += 1
+            continue
+        if part.startswith("-"):
+            index += 1
+            continue
+        return part
+    return None
+
+
+def _git_subcommand_args(parts: list[str]) -> tuple[str | None, list[str]]:
+    index = _git_executable_index(parts)
+    if index is None:
+        return None, []
+    index += 1
+    while index < len(parts):
+        part = parts[index]
+        if part == "--":
+            return None, []
+        if part in _GIT_OPTIONS_WITH_VALUE:
+            index += 2
+            continue
+        if any(part.startswith(option + "=") for option in _GIT_OPTIONS_WITH_VALUE if option.startswith("--")):
+            index += 1
+            continue
+        if part.startswith("-"):
+            index += 1
+            continue
+        return part, parts[index + 1:]
+    return None, []
+
+
+def _is_allowed_no_commit_git_integration(parts: list[str]) -> bool:
+    subcommand, args = _git_subcommand_args(parts)
+    if subcommand == "merge":
+        return "--no-commit" in args and "--commit" not in args
+    if subcommand == "cherry-pick":
+        return ("--no-commit" in args or "-n" in args) and "--commit" not in args
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -210,11 +337,6 @@ def _is_relative_to(path: Path, root: Path) -> bool:
         return True
     except ValueError:
         return False
-
-
-def _is_under_bigcode_dir(path: Path) -> bool:
-    """Return True if the path is inside a .bigcode directory."""
-    return ".bigcode" in path.parts
 
 
 def _is_unsafe_network_host(hostname: str) -> bool:

@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import Any
 
 from bigcode.hooks import HookConfigError, load_hooks
-from bigcode.defaults import ensure_default_resources
 from bigcode.sandbox.models import (
     FilesystemSandboxConfig,
     NetworkSandboxConfig,
@@ -50,10 +49,15 @@ def load_runtime_config(
     """
     env = env or os.environ
     cwd_path = Path(cwd).resolve(strict=True)
-    repo_root = find_repo_root(cwd_path)
+    team_repo_override = env.get("BIGCODE_TEAM_REPO_ROOT", "").strip()
+    repo_root = Path(team_repo_override).resolve(strict=False) if team_repo_override else find_repo_root(cwd_path)
     home = Path(env.get("BIGCODE_HOME", str(Path.home() / ".bigcode"))).expanduser()
-    ensure_default_resources(home)
-    project_state_dir = home / "projects" / project_id_for_path(repo_root)
+    team_project_state_override = env.get("BIGCODE_TEAM_PROJECT_STATE_DIR", "").strip()
+    project_state_dir = (
+        Path(team_project_state_override).resolve(strict=False)
+        if team_project_state_override
+        else home / "projects" / project_id_for_path(repo_root)
+    )
 
     # 配置是分层加载的：用户级 home 最先读，项目级和当前目录级后读。
     # 后面的层会覆盖前面的同名字段，因此 cwd/.bigcode 可以覆盖 repo/.bigcode。
@@ -132,6 +136,7 @@ def load_runtime_config(
     task_default = env.get("BIGCODE_TASK_LIST_ID") or settings.get("tasks", {}).get("default_task_list_id")
 
     sandbox_config = _parse_sandbox_settings(settings.get("sandbox") or {}, errors)
+    worktree_symlink_directories = _parse_worktree_symlink_directories(settings.get("worktree") or {}, errors)
     subagent_settings = settings.get("subagents") or {}
     if not isinstance(subagent_settings, dict):
         errors.append("subagents settings must be an object; using defaults")
@@ -158,8 +163,11 @@ def load_runtime_config(
         plan_default_dir=plan_dir,
         compact=compact_config,
         sandbox_config=sandbox_config,
+        worktree_symlink_directories=worktree_symlink_directories,
         task_default_list_id=task_default,
         config_errors=errors,
+        team_repo_root_override=Path(team_repo_override).resolve(strict=False) if team_repo_override else None,
+        team_project_state_dir_override=Path(team_project_state_override).resolve(strict=False) if team_project_state_override else None,
     )
 
 
@@ -243,10 +251,31 @@ def _resolve_workspace_roots(cwd: Path, configured: list[Any], errors: list[str]
     return _dedupe_paths(roots)
 
 
+def _parse_worktree_symlink_directories(data: dict[str, Any], errors: list[str]) -> list[str]:
+    if not isinstance(data, dict):
+        errors.append("worktree settings must be an object; using defaults")
+        return []
+    raw = data.get("symlinkDirectories") or []
+    if not isinstance(raw, list):
+        errors.append("worktree.symlinkDirectories must be a list of strings; using []")
+        return []
+    out: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            errors.append(f"worktree.symlinkDirectories item {item!r} is invalid; skipping")
+            continue
+        value = item.strip().strip("/")
+        if value in {".", ".."} or ".." in Path(value).parts:
+            errors.append(f"worktree.symlinkDirectories item {item!r} must not contain '..'; skipping")
+            continue
+        out.append(value)
+    return list(dict.fromkeys(out))
+
+
 def _parse_permissions(data: dict[str, Any], errors: list[str]) -> ToolPermissionContext:
     """把 settings.json 中的 permissions 字段转为 ToolPermissionContext。"""
     mode = data.get("mode", "default")
-    if mode not in {"default", "acceptEdits", "plan", "bypassPermissions", "dontAsk"}:
+    if mode not in {"default", "acceptEdits", "plan", "bypassPermissions", "dontAsk", "auto"}:
         # 配置错误不直接中断启动，而是降级到 default 并记录 warning。
         # 这样用户还能运行 /doctor 看到完整诊断。
         errors.append(f"invalid permission mode {mode!r}; using default")

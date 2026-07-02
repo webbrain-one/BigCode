@@ -13,10 +13,12 @@ from bigcode.subagents.definitions import AgentDefinition, AgentDefinitionError,
 from bigcode.subagents.fork import FORK_BOILERPLATE_TAG, ForkError, build_forked_messages
 from bigcode.subagents.tool_filter import resolve_agent_tools
 from bigcode.subagents.tasks import AgentTaskState
-from bigcode.tools import ToolExecutionContext, build_default_registry
+from bigcode.tools import ToolExecutionContext, ToolRunner, ToolUse, build_default_registry
+from bigcode.tools.bash.Bash import BashInput, BashTool
 from bigcode.tools.permissions import ToolPermissionContext
 from bigcode.tools.read_file_state import ReadFileState
-from bigcode.tools.subagents.Agent import AgentTool, AgentToolInput
+from bigcode.tools.subagents.Agent import AgentTool, AgentToolInput, _build_teammate_fork_messages
+from bigcode.tools.write.Write import WriteTool, WriteInput
 
 
 class SubAgentSystemTests(unittest.TestCase):
@@ -143,6 +145,19 @@ Project prompt.
         self.assertNotIn("Write", names)
         self.assertIn("Read", names)
 
+    def test_teammate_fork_messages_drop_pending_tool_uses_without_interrupted_stub(self) -> None:
+        messages = [
+            SystemPromptSnapshotMessage("system"),
+            UserMessage("hello"),
+            AssistantMessage([ToolUseBlock(id="toolu_1", name="Agent", input={"prompt": "x"})]),
+        ]
+
+        forked = _build_teammate_fork_messages(messages, "finish task")
+
+        serialized = [str(getattr(block, "content", "")) for message in forked if isinstance(message, UserMessage) for block in message.content]
+        self.assertFalse(any("interrupted" in item for item in serialized))
+        self.assertFalse(any(getattr(message, "origin", "") == "fork" for message in forked if isinstance(message, UserMessage) and message.is_meta))
+
     def test_agent_tool_launches_fork_in_background(self) -> None:
         session = FakeAgentSession()
         ctx = _tool_context(session)
@@ -159,6 +174,86 @@ Project prompt.
         self.assertIsNotNone(session.started_initial_messages)
         assert session.started_initial_messages is not None
         self.assertIn(FORK_BOILERPLATE_TAG, session.started_initial_messages[-1].content[0].text)  # type: ignore[attr-defined]
+
+    def test_dontask_allows_ordinary_workspace_write_without_prompt(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            workspace = Path(td) / "workspace"
+            workspace.mkdir()
+            target = workspace / "note.txt"
+            registry = build_default_registry()
+
+            dontask_ctx = ToolExecutionContext(
+                cwd=workspace,
+                workspace_roots=[workspace],
+                permission_context=ToolPermissionContext(mode="dontAsk"),
+                read_file_state=ReadFileState(),
+                abort_event=Event(),
+                session_id="sess-dontask",
+                tool_registry=registry,
+            )
+            dontask_result = asyncio.run(
+                ToolRunner(registry).run_one(
+                    ToolUse("toolu_1", "Write", {"file_path": str(target), "content": "x"}),
+                    dontask_ctx,
+                )
+            )
+            self.assertFalse(dontask_result.is_error)
+            self.assertEqual(target.read_text(encoding="utf-8"), "x")
+
+            bypass_target = workspace / "note-bypass.txt"
+            bypass_ctx = ToolExecutionContext(
+                cwd=workspace,
+                workspace_roots=[workspace],
+                permission_context=ToolPermissionContext(mode="bypassPermissions"),
+                read_file_state=ReadFileState(),
+                abort_event=Event(),
+                session_id="sess-bypass",
+                tool_registry=registry,
+            )
+            bypass_result = asyncio.run(
+                ToolRunner(registry).run_one(
+                    ToolUse("toolu_2", "Write", {"file_path": str(bypass_target), "content": "ok"}),
+                    bypass_ctx,
+                )
+            )
+            self.assertFalse(bypass_result.is_error)
+            self.assertEqual(bypass_target.read_text(encoding="utf-8"), "ok")
+
+    def test_dontask_still_denies_unrelaxable_permissions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            workspace = Path(td) / "workspace"
+            workspace.mkdir()
+            outside = Path(td) / "outside.txt"
+            registry = build_default_registry()
+
+            dontask_ctx = ToolExecutionContext(
+                cwd=workspace,
+                workspace_roots=[workspace],
+                permission_context=ToolPermissionContext(mode="dontAsk"),
+                read_file_state=ReadFileState(),
+                abort_event=Event(),
+                session_id="sess-dontask",
+                tool_registry=registry,
+            )
+
+            write_result = asyncio.run(
+                ToolRunner(registry).run_one(
+                    ToolUse("toolu_3", "Write", {"file_path": str(outside), "content": "x"}),
+                    dontask_ctx,
+                )
+            )
+            self.assertTrue(write_result.is_error)
+            self.assertIn("outside workspace", write_result.error_message)
+            self.assertFalse(outside.exists())
+
+            bash_result = asyncio.run(
+                ToolRunner(registry).run_one(
+                    ToolUse("toolu_4", "Bash", {"command": "python3 -c \"print('hi')\"", "timeout": 5}),
+                    dontask_ctx,
+                )
+            )
+            self.assertTrue(bash_result.is_error)
+            self.assertIn("permission denied", bash_result.error_message)
 
     def test_agent_tool_uses_loaded_definition_for_sync_run(self) -> None:
         session = FakeAgentSession()

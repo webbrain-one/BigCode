@@ -1,78 +1,190 @@
-"""Tool filtering rules for SubAgents."""
 from __future__ import annotations
 
-from bigcode.subagents.definitions import AgentDefinition
+from typing import TYPE_CHECKING, Any
+
 from bigcode.tools import ToolRegistry
-from bigcode.tools.base import BaseTool
 
+if TYPE_CHECKING:
+    from bigcode.subagents.parser import AgentDef
+    from bigcode.teams.manager import TeamManager
 
-ALL_AGENT_DISALLOWED_TOOLS: frozenset[str] = frozenset(
-    {
-        "Agent",
-        "AskUserQuestion",
-        "EnterPlanMode",
-        "ExitPlanMode",
-        "TaskStop",
-    }
+ALL_AGENT_DISALLOWED_TOOLS: frozenset[str] = frozenset({
+    "TaskOutput",
+    "ExitPlanMode",
+    "EnterPlanMode",
+    "Agent",
+    "AskUserQuestion",
+    "TaskStop",
+    "Workflow",
+})
+
+CUSTOM_AGENT_DISALLOWED_TOOLS: frozenset[str] = frozenset({
+    "TaskOutput",
+    "ExitPlanMode",
+    "EnterPlanMode",
+    "Agent",
+    "AskUserQuestion",
+    "TaskStop",
+    "Workflow",
+})
+
+ASYNC_AGENT_ALLOWED_TOOLS: frozenset[str] = frozenset({
+    "Read",
+    "WebSearch",
+    "TodoWrite",
+    "Grep",
+    "WebFetch",
+    "Glob",
+    "Bash",
+    "Edit",
+    "Write",
+    "NotebookEdit",
+    "Skill",
+    "LoadSkill",
+    "SyntheticOutput",
+    "ToolSearch",
+    "EnterWorktree",
+    "ExitWorktree",
+})
+
+TEAMMATE_COORDINATION_TOOLS: frozenset[str] = frozenset({
+    "TaskCreate",
+    "TaskGet",
+    "TaskList",
+    "TaskUpdate",
+    "SendMessage",
+})
+
+IN_PROCESS_TEAMMATE_ALLOWED_TOOLS: frozenset[str] = (
+    ASYNC_AGENT_ALLOWED_TOOLS | TEAMMATE_COORDINATION_TOOLS | frozenset({
+        "CronCreate",
+        "CronDelete",
+        "CronList",
+    })
 )
 
-CUSTOM_AGENT_DISALLOWED_TOOLS: frozenset[str] = ALL_AGENT_DISALLOWED_TOOLS
-
-ASYNC_AGENT_ALLOWED_TOOLS: frozenset[str] = frozenset(
-    {
-        "Read",
-        "Edit",
-        "Write",
-        "Glob",
-        "Grep",
-        "Bash",
-        "WebFetch",
-        "WebSearch",
-        "SkillLoad",
-        "SkillResourceRead",
-        "McpTool",
-        "Tool_Search",
-    }
-)
+COORDINATOR_MODE_ALLOWED_TOOLS: frozenset[str] = frozenset({
+    "Read",
+    "Glob",
+    "Grep",
+    "Bash",
+    "Edit",
+    "Write",
+    "Agent",
+    "TaskStop",
+    "SendMessage",
+    "SyntheticOutput",
+    "TeamCreate",
+    "TeamDelete",
+    "Tool_Search",
+})
 
 
-def resolve_agent_tools(parent: ToolRegistry, definition: AgentDefinition, *, is_background: bool = False) -> ToolRegistry:
-    """Apply global, async, and definition-level SubAgent tool filters."""
-    tools = {tool.name: tool for tool in parent.list_tools()}
+def _is_mcp_tool(name: str) -> bool:
+    return name.startswith("mcp__")
+
+
+def resolve_agent_tools(
+    parent_registry: ToolRegistry,
+    definition: AgentDef,
+    is_background: bool = False,
+) -> ToolRegistry:
+    all_tools = {t.name: t for t in parent_registry.list_tools()}
+
+    mcp_tools = {name: tool for name, tool in all_tools.items() if _is_mcp_tool(name)}
+    all_tools = {name: tool for name, tool in all_tools.items() if not _is_mcp_tool(name)}
 
     for name in ALL_AGENT_DISALLOWED_TOOLS:
-        tools.pop(name, None)
+        all_tools.pop(name, None)
 
-    if definition.source in {"project", "user", "plugin"}:
+    if definition.source in ("project", "user", "plugin"):
         for name in CUSTOM_AGENT_DISALLOWED_TOOLS:
-            tools.pop(name, None)
+            all_tools.pop(name, None)
 
     if is_background:
-        tools = {name: tool for name, tool in tools.items() if name in ASYNC_AGENT_ALLOWED_TOOLS or getattr(tool, "is_mcp", False)}
-
-    for name in definition.disallowed_tools or []:
-        tool = _get_by_name_or_alias(tools, name)
-        if tool is not None:
-            tools.pop(tool.name, None)
-
-    if definition.tools is not None:
-        allowed = set(definition.tools)
-        tools = {
+        all_tools = {
             name: tool
-            for name, tool in tools.items()
-            if name in allowed or allowed.intersection(set(tool.aliases)) or getattr(tool, "is_mcp", False)
+            for name, tool in all_tools.items()
+            if name in ASYNC_AGENT_ALLOWED_TOOLS
         }
 
-    child = ToolRegistry()
-    for tool in tools.values():
-        child.register(tool)
-    child.inherit_discoveries_from(parent)
-    return child
+    if definition.disallowed_tools:
+        for name in definition.disallowed_tools:
+            all_tools.pop(name, None)
+
+    if definition.tools:
+        allowed_set = set(definition.tools)
+        all_tools = {
+            name: tool
+            for name, tool in all_tools.items()
+            if name in allowed_set
+        }
+
+    filtered = ToolRegistry()
+    for tool in mcp_tools.values():
+        filtered.register(tool)
+    for tool in all_tools.values():
+        filtered.register(tool)
+    return filtered
 
 
-def _get_by_name_or_alias(tools: dict[str, BaseTool], name: str) -> BaseTool | None:
-    for tool in tools.values():
-        aliases = set(getattr(tool, "aliases", ()))
-        if getattr(tool, "name", None) == name or name in aliases:
-            return tool
-    return None
+def apply_coordinator_filter(parent_registry: ToolRegistry) -> ToolRegistry:
+    all_tools = {t.name: t for t in parent_registry.list_tools()}
+    filtered = ToolRegistry()
+    for name, tool in all_tools.items():
+        if name in COORDINATOR_MODE_ALLOWED_TOOLS or _is_mcp_tool(name):
+            filtered.register(tool)
+    return filtered
+
+
+def build_teammate_tools(
+    parent_registry: ToolRegistry,
+    team_manager: TeamManager,
+    team_name: str,
+    agent_id: str,
+    agent_name: str,
+    backend_type: str,
+    definition: AgentDef | None = None,
+) -> ToolRegistry:
+    from bigcode.teams.models import BackendType
+    from bigcode.tools.send_message import SendMessageTool
+    from bigcode.tools.task_create import TaskCreateTool
+    from bigcode.tools.task_get import TaskGetTool
+    from bigcode.tools.task_list import TaskListTool
+    from bigcode.tools.task_update import TaskUpdateTool
+
+    if backend_type == BackendType.IN_PROCESS.value:
+        all_tools = {t.name: t for t in parent_registry.list_tools()}
+        filtered = {name: tool for name, tool in all_tools.items() if name not in {"TeamCreate", "TeamDelete"}}
+    else:
+        filtered = {t.name: t for t in parent_registry.list_tools()}
+        filtered.pop("TeamCreate", None)
+        filtered.pop("TeamDelete", None)
+
+    if definition is not None:
+        if definition.disallowed_tools:
+            for name in definition.disallowed_tools:
+                filtered.pop(name, None)
+        if definition.tools:
+            allowed_set = set(definition.tools) | TEAMMATE_COORDINATION_TOOLS
+            filtered = {
+                name: tool
+                for name, tool in filtered.items()
+                if name in allowed_set
+            }
+
+    coordination_tools = [
+        TaskCreateTool(team_manager, team_name, agent_name),
+        TaskGetTool(team_manager, team_name, agent_name),
+        TaskListTool(team_manager, team_name, agent_name),
+        TaskUpdateTool(team_manager, team_name, agent_name),
+        SendMessageTool(team_manager, team_name, agent_id, agent_name),
+    ]
+
+    registry = ToolRegistry()
+    for tool in filtered.values():
+        registry.register(tool)
+    for tool in coordination_tools:
+        registry.register(tool)
+
+    return registry

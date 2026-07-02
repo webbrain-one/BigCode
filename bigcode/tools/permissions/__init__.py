@@ -23,7 +23,13 @@ from .pipeline import (
     decide_permission,
 )
 from .rules import RuleEngine, parse_permission_rule_string
-from .safety import DangerousCommandDetector, check_hard_deny, check_safety_for_target, classify_bash
+from .safety import (
+    DangerousCommandDetector,
+    check_hard_deny,
+    check_safety_for_target,
+    check_team_lead_git_boundary,
+    classify_bash,
+)
 
 __all__ = [
     "PermissionMode",
@@ -41,6 +47,7 @@ __all__ = [
     "check_mode_policy_for_target",
     "check_safety_for_target",
     "check_hard_deny",
+    "check_team_lead_git_boundary",
     "classify_bash",
     "parse_permission_rule_string",
     "allow_with_mode_policy",

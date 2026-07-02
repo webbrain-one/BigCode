@@ -218,7 +218,7 @@ def build_environment_context(
         "This context describes the current BigCode runtime. Use it when relevant; do not repeat it back to the user.",
         "",
         "## Basic Environment",
-        f"- Working directory: {config.cwd}",
+        f"- Working directory: {getattr(config, 'cwd', '(unknown)')}",
         f"- Repository root: {config.repo_root}",
         f"- Platform: {platform.system()} {platform.release()}",
         f"- Current time: {dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",

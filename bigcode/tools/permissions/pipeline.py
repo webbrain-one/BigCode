@@ -36,6 +36,13 @@ async def decide_permission(
     """按整工具规则、工具内容检查、bypass、整工具 allow 的顺序收敛权限。"""
 
     target = build_permission_target(tool, input_model)
+    if ctx.permission_context.mode == "auto":
+        return PermissionDecision(
+            "allow",
+            message="Allowed by auto mode.",
+            updated_input=input_model,
+            decision_reason={"type": "mode"},
+        )
     engine = _engine_from_context(ctx)
 
     # 1. 整工具 deny。只看工具名，不看参数。
@@ -58,23 +65,43 @@ async def decide_permission(
     else:
         decision = tool_decision
 
-    # 4. 不可放宽结果直接返回。
+    # 4. dontAsk 模式下仅放宽 bash-unknown。危险命令、显式规则、路径边界
+    # 仍由前面的 deny/ask 保持不可放宽。
+    if ctx.permission_context.mode == "dontAsk" and decision.behavior == "ask":
+        if decision.reason == "bash-unknown" and decision.reason_type == "safetyCheck":
+            return PermissionDecision(
+                "allow",
+                message="Allowed by dontAsk mode (unknown Bash command).",
+                updated_input=input_model,
+                decision_reason={"type": "mode"},
+            )
+
+    # 4b. 不可放宽结果直接返回。
     if _is_unrelaxable(decision):
         return decision
 
-    # 5. bypassPermissions 只放宽普通 ask/passthrough。
+    # 5. dontAsk/bypassPermissions 只放宽普通 ask/passthrough。
+    if ctx.permission_context.mode == "dontAsk":
+        return PermissionDecision(
+            "allow",
+            message="Allowed by dontAsk mode without prompting.",
+            updated_input=input_model,
+            decision_reason={"type": "mode"},
+        )
+
+    # 6. bypassPermissions 只放宽普通 ask/passthrough。
     if ctx.permission_context.mode == "bypassPermissions":
         return PermissionDecision(
             "allow", message="Allowed by bypassPermissions mode.",
             updated_input=input_model, decision_reason={"type": "mode"},
         )
 
-    # 6. 整工具 allow 只能放宽剩余普通结果。
+    # 7. 整工具 allow 只能放宽剩余普通结果。
     whole_rule = engine.match_tool(target, "allow")
     if whole_rule:
         return _decision_from_rule(whole_rule, "allow", "Allowed by explicit tool rule.")
 
-    # 7. 使用工具/通用层剩余结果；passthrough 没有自动允许依据，转 ask。
+    # 8. 使用工具/通用层剩余结果；passthrough 没有自动允许依据，转 ask。
     if decision.behavior == "allow":
         return decision
     if decision.behavior == "ask":

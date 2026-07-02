@@ -14,6 +14,8 @@ from .console import BigCodeTUI
 from .prompt import BigCodePromptUI, read_yes_no_plain
 from .renderer import BigCodeStreamRenderer
 
+_LEAD_MAILBOX_POLL_INTERVAL = 0.5
+
 
 class BigCodeRepl:
     """Owns terminal-only interaction around an AgentSession."""
@@ -28,6 +30,7 @@ class BigCodeRepl:
         self.prompt_ui: BigCodePromptUI | None = None
         self._terminal_input_busy = threading.Event()
         self._renderer: BigCodeStreamRenderer | None = None
+        self._lead_mailbox_poll_interval = _LEAD_MAILBOX_POLL_INTERVAL
 
     async def run(self) -> None:
         """Run the interactive command loop."""
@@ -84,19 +87,25 @@ class BigCodeRepl:
         try:
             while True:
                 try:
-                    line = await self.prompt_ui.read_prompt()
+                    source, line = await self._read_next_tty_input()
                 except (EOFError, KeyboardInterrupt):
                     self.ui.print()
                     break
-                line = line.strip()
-                if not line:
-                    continue
-                self.ui.print(f"You: {line}")
-                if line.startswith("/"):
-                    should_exit = await self.handle_command(line)
-                    if should_exit:
-                        break
-                    continue
+                if source == "user":
+                    line = line.strip()
+                    if not line:
+                        continue
+                    self.ui.print(f"You: {line}")
+                    if line.startswith("/"):
+                        should_exit = await self.handle_command(line)
+                        if should_exit:
+                            break
+                        continue
+                else:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    self.ui.print(line)
                 try:
                     await self.run_turn(line, allow_escape_cancel=True)
                 except Exception as exc:
@@ -105,6 +114,54 @@ class BigCodeRepl:
                 self.ui.print()
         finally:
             restore_terminal()
+
+    async def _read_next_tty_input(self) -> tuple[str, str]:
+        """Read user input, or wake the lead when team mailbox messages arrive."""
+        if self.prompt_ui is None:
+            raise RuntimeError("Prompt UI is not initialized.")
+        if not self._should_watch_lead_mailbox():
+            return "user", await self.prompt_ui.read_prompt()
+
+        prompt_task = asyncio.create_task(self.prompt_ui.read_prompt())
+        mailbox_task = asyncio.create_task(self._wait_for_lead_mailbox_notification())
+        try:
+            done, _ = await asyncio.wait(
+                {prompt_task, mailbox_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if prompt_task in done:
+                return "user", prompt_task.result()
+            notification = mailbox_task.result()
+            prompt_task.cancel()
+            await asyncio.gather(prompt_task, return_exceptions=True)
+            return "team-notification", notification
+        finally:
+            for task in (prompt_task, mailbox_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(prompt_task, mailbox_task, return_exceptions=True)
+
+    def _should_watch_lead_mailbox(self) -> bool:
+        return (
+            getattr(self.session, "team_role", None) == "lead"
+            and getattr(self.session, "team_manager", None) is not None
+        )
+
+    async def _wait_for_lead_mailbox_notification(self) -> str:
+        while True:
+            if self._renderer is None and not self._terminal_input_busy.is_set():
+                notification = self._drain_lead_mailbox_notification()
+                if notification:
+                    return notification
+            await asyncio.sleep(self._lead_mailbox_poll_interval)
+
+    def _drain_lead_mailbox_notification(self) -> str:
+        manager = getattr(self.session, "team_manager", None)
+        drain = getattr(manager, "drain_lead_mailbox", None)
+        if not callable(drain):
+            return ""
+        notifications = [note for note in drain() if str(note).strip()]
+        return "\n\n".join(notifications)
 
     def _repl_history_path(self) -> Any:
         return self.session.config.project_state_dir / "repl_history"
@@ -247,7 +304,7 @@ class BigCodeRepl:
     def _status_rows(self) -> dict[str, Any]:
         rows: dict[str, Any] = {
             "session": self.session.session_id,
-            "cwd": self.session.config.cwd,
+            "cwd": getattr(self.session, "effective_cwd", self.session.config.cwd),
             "model": self.session.model_ref,
             "protocol": self.session.model_protocol_label(),
             "permission mode": self.session.permission_context.mode,
@@ -257,14 +314,6 @@ class BigCodeRepl:
         }
         if self.session.last_verification:
             rows["last verification"] = f"{self.session.last_verification.get('command')} (exit {self.session.last_verification.get('exit_code')})"
-        counts = self.session.agent_task_store.status_counts()
-        total_background = sum(counts.values())
-        rows["background subagents"] = (
-            f"{total_background} "
-            f"(queued {counts.get('queued', 0)}, running {counts.get('running', 0)}, "
-            f"completed {counts.get('completed', 0)}, failed {counts.get('failed', 0)}, "
-            f"cancelled {counts.get('cancelled', 0)})"
-        )
         rows["fastmcp available"] = self.session.mcp_manager.fastmcp_available
         return rows
 

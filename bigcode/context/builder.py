@@ -67,8 +67,6 @@ class ContextBuildDeps:
     tool_names: list[str]
     permission_mode: str = "default"
     plan_mode_state: object | None = None
-    task_store: object | None = None
-    task_list_id: str | None = None
     capabilities: list[str] = field(default_factory=list)
     capability_index_sessions: set[str] = field(default_factory=set)
     hook_prompt_messages: list[str] = field(default_factory=list)
@@ -129,9 +127,6 @@ async def build_context_for_api(messages: list[MessageBase], deps: ContextBuildD
 def _build_dynamic_attachments(deps: ContextBuildDeps) -> list[Attachment]:
     attachments: list[Attachment] = []
     attachments.extend(_plan_mode_attachments(deps))
-    task_attachment = _task_reminder_attachment(deps)
-    if task_attachment:
-        attachments.append(task_attachment)
     capability_attachment = _capability_index_attachment(deps)
     if capability_attachment:
         attachments.append(capability_attachment)
@@ -192,18 +187,6 @@ def build_plan_mode_reminder(plan_path: str, plan_exists: bool, iteration: int) 
     return _PLAN_MODE_SPARSE_REMINDER.format(plan_path=plan_path)
 
 
-def _task_reminder_attachment(deps: ContextBuildDeps) -> Attachment | None:
-    if not deps.task_store or not deps.task_list_id:
-        return None
-    try:
-        tasks = [t for t in deps.task_store.list(deps.task_list_id) if t.status != "completed" and not t.metadata.get("_internal")]
-    except Exception:
-        return None
-    if not tasks:
-        return None
-    lines = ["Current unfinished tasks:"]
-    lines.extend(f"- [{t.status}] {t.id}: {t.subject}" for t in tasks[:20])
-    return Attachment(type="todo_reminder", text="\n".join(lines), source="TaskReminder")
 
 
 def _capability_index_attachment(deps: ContextBuildDeps) -> Attachment | None:
