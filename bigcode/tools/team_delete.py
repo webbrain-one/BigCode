@@ -14,8 +14,12 @@ class TeamDeleteInput(BaseModel):
 class TeamDeleteTool(BaseTool[TeamDeleteInput, dict]):
     name = "TeamDelete"
     description = (
-        "Delete an Agent Team. Terminates all pane processes, removes worktrees, "
-        "cleans up mailbox and team directory. Requires all members to be idle."
+        "Cleanup after integration only. Delete an Agent Team after the lead has "
+        "already integrated teammate commits into the current workspace and verified "
+        "the user-visible result. Terminates all pane processes, removes worktrees, "
+        "cleans up mailbox and team directory. Requires all members to be idle. "
+        "Do not call before integration because removed worktrees can no longer be used "
+        "as the source for merging or cherry-picking teammate work."
     )
     input_model = TeamDeleteInput
     permission_category = "state"

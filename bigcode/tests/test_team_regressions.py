@@ -19,7 +19,7 @@ from bigcode.teams.models import BackendType
 from bigcode.teams.shared_task import SharedTaskStore
 from bigcode.teams.spawn_tmux import build_cli_command
 from bigcode.tools import ToolExecutionContext, ToolRunner, ToolUse, build_default_registry
-from bigcode.tools.agent_tool import AgentTool
+from bigcode.tools.agent_tool import TEAMMATE_ADDENDUM, AgentTool
 from bigcode.tools.bash.Bash import BashInput, BashTool
 from bigcode.tools.permissions import decide_permission
 from bigcode.tools.permissions.models import PermissionRule, ToolPermissionContext
@@ -30,6 +30,7 @@ from bigcode.tools.task_get import TaskGetInput, TaskGetTool
 from bigcode.tools.task_list import TaskListInput, TaskListTool
 from bigcode.tools.task_update import TaskUpdateInput, TaskUpdateTool
 from bigcode.tools.team_create import TeamCreateTool
+from bigcode.tools.team_delete import TeamDeleteTool
 
 
 class TeamSpawnCommandTests(TestCase):
@@ -80,10 +81,16 @@ class TeamSpawnCommandTests(TestCase):
             self.assertIn("git status --short --ignored=matching", content)
             self.assertIn("git branch --show-current", content)
             self.assertIn("worktree_path", content)
-            self.assertIn("most recent relevant commit", content)
-            self.assertIn("may commit in your own worktree", content)
-            self.assertIn("committable", content)
+            self.assertIn("MUST commit it in your own worktree", content)
+            self.assertIn("git add <files>", content)
             self.assertIn("git add -f", content)
+            self.assertIn("git commit -m", content)
+            self.assertIn("dangerously_disable_sandbox: true", content)
+            self.assertIn("status=completed|blocked", content)
+            self.assertIn("head_commit", content)
+            self.assertIn("changed_files", content)
+            self.assertIn("git log --oneline -n 3", content)
+            self.assertIn("do not claim completion", content)
             self.assertIn("git metadata or sandbox visibility problem", content)
             self.assertIn("Finish the draft story.", content)
 
@@ -358,6 +365,9 @@ class TeammateRuntimeContextTests(TestCase):
     def test_teamcreate_and_lead_workflow_prompt_prefer_git_integration(self):
         self.assertNotIn("MergeWorktree", TeamCreateTool.description)
         self.assertIn("BOTH team_name and name", TeamCreateTool.description)
+        self.assertIn("Users cannot see teammate worktrees", TeamCreateTool.description)
+        self.assertIn("integrated into the lead's current workspace", TeamCreateTool.description)
+        self.assertIn("MUST commit any deliverable", TeamCreateTool.description)
         self.assertIn("git status --short", TeamCreateTool.description)
         self.assertIn("git branch --show-current", TeamCreateTool.description)
         self.assertIn("git log --oneline --decorate -n 5", TeamCreateTool.description)
@@ -365,6 +375,9 @@ class TeammateRuntimeContextTests(TestCase):
         self.assertIn("git merge --no-commit", TeamCreateTool.description)
         self.assertIn("git cherry-pick -n", TeamCreateTool.description)
         self.assertIn("must not run `git add`, `git commit`, `git config`, or `git push`", TeamCreateTool.description)
+        self.assertIn("Do not call TeamDelete before integration", TeamCreateTool.description)
+        self.assertIn("TeamDelete is cleanup after integration", TeamCreateTool.description)
+        self.assertIn("verify the target files exist in the lead's current workspace", TeamCreateTool.description)
         self.assertIn("Do not copy files", TeamCreateTool.description)
         self.assertIn("final staging and commit are left to the user", TeamCreateTool.description)
         self.assertIn("Do not rebuild missing teammate deliverables directly", TeamCreateTool.description)
@@ -381,6 +394,9 @@ class TeammateRuntimeContextTests(TestCase):
             )
             text = reminder.content[0].text  # type: ignore[attr-defined]
             self.assertNotIn("MergeWorktree", text)
+            self.assertIn("user can only see final results that are integrated into your current workspace", text)
+            self.assertIn("MUST commit any deliverable", text)
+            self.assertIn("not summarizing and not TeamDelete", text)
             self.assertIn("git status --short", text)
             self.assertIn("git branch --show-current", text)
             self.assertIn("git log --oneline --decorate -n 5", text)
@@ -388,13 +404,43 @@ class TeammateRuntimeContextTests(TestCase):
             self.assertIn("git merge --no-commit", text)
             self.assertIn("git cherry-pick -n", text)
             self.assertIn("do not run `git add`, `git commit`, `git config`, or `git push`", text)
+            self.assertIn("verify the target files exist in your current workspace", text)
+            self.assertIn("Do not call TeamDelete before integration", text)
+            self.assertIn("TeamDelete is cleanup after integration", text)
             self.assertIn("Do not copy files", text)
             self.assertIn("final staging and commit", text)
+            self.assertIn("integrated into the current workspace and left for review/stage/commit", text)
             self.assertIn("Do not rebuild missing teammate deliverables directly", text)
             self.assertIn("sandbox or worktree visibility problem", text)
 
+    def test_teammate_prompts_require_commit_and_fixed_report_fields(self):
+        self.assertIn("MUST make it git-integrable by committing it in your own worktree", TEAMMATE_ADDENDUM)
+        self.assertIn("git status --short --ignored=matching", TEAMMATE_ADDENDUM)
+        self.assertIn("git add <files>", TEAMMATE_ADDENDUM)
+        self.assertIn("git add -f <files>", TEAMMATE_ADDENDUM)
+        self.assertIn("git commit -m", TEAMMATE_ADDENDUM)
+        self.assertIn("dangerously_disable_sandbox: true", TEAMMATE_ADDENDUM)
+        self.assertIn("status=completed|blocked", TEAMMATE_ADDENDUM)
+        self.assertIn("worktree_path", TEAMMATE_ADDENDUM)
+        self.assertIn("branch", TEAMMATE_ADDENDUM)
+        self.assertIn("head_commit", TEAMMATE_ADDENDUM)
+        self.assertIn("changed_files", TEAMMATE_ADDENDUM)
+        self.assertIn("git status", TEAMMATE_ADDENDUM)
+        self.assertIn("git log --oneline -n 3", TEAMMATE_ADDENDUM)
+        self.assertIn("whether you used `git add -f`", TEAMMATE_ADDENDUM)
+        self.assertIn("send `status=blocked`", TEAMMATE_ADDENDUM)
+
+    def test_teamdelete_description_is_cleanup_after_integration(self):
+        self.assertIn("Cleanup after integration only", TeamDeleteTool.description)
+        self.assertIn("already integrated teammate commits into the current workspace", TeamDeleteTool.description)
+        self.assertIn("verified the user-visible result", TeamDeleteTool.description)
+        self.assertIn("Do not call before integration", TeamDeleteTool.description)
+
     def test_coordinator_prompt_prefers_git_integration_before_copy(self):
         prompt = get_coordinator_system_prompt()
+        self.assertIn("user-visible completion means teammate work is integrated into the current workspace", prompt)
+        self.assertIn("MUST commit any deliverable", prompt)
+        self.assertIn("not summarizing and not TeamDelete", prompt)
         self.assertIn("git status --short", prompt)
         self.assertIn("git branch --show-current", prompt)
         self.assertIn("git log --oneline --decorate -n 5", prompt)
@@ -402,6 +448,9 @@ class TeammateRuntimeContextTests(TestCase):
         self.assertIn("git merge --no-commit", prompt)
         self.assertIn("git cherry-pick -n", prompt)
         self.assertIn("Do not run `git add`, `git commit`, `git config`, or `git push`", prompt)
+        self.assertIn("verify the target files exist in the current workspace", prompt)
+        self.assertIn("Do not call TeamDelete before integration", prompt)
+        self.assertIn("TeamDelete is cleanup after integration", prompt)
         self.assertIn("Do not copy files", prompt)
         self.assertIn("final staging and commit belong to the user", prompt)
         self.assertIn("Do not rebuild missing teammate deliverables directly", prompt)

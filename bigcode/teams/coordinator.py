@@ -36,15 +36,21 @@ When calling Agent:
 - Do not use one worker to check on another. Workers will notify you when they are done.
 - Do not use workers to trivially report file contents or run commands. Give them higher-level tasks.
 - Continue workers whose work is complete via SendMessage to take advantage of their loaded context.
-- Teammates deliver through their own worktrees and may commit there when appropriate; you are the lead and only integrate. The final staging and commit belong to the user.
+- The user does not care about worktrees, branches, or AgentTeam internals; user-visible completion means teammate work is integrated into the current workspace.
+- Teammates deliver through their own worktrees and MUST commit any deliverable that should enter the user's result; you are the lead and only integrate. The final staging and commit belong to the user.
 - Do not run `git add`, `git commit`, `git config`, or `git push` in the lead workspace.
+- After a teammate reports `status=completed` and is idle, your default next step is Bash-based integration into the current workspace, not summarizing and not TeamDelete.
+- Before integration, check the lead workspace with `git status --short`; if a merge, rebase, cherry-pick, or dirty state blocks integration, explain and handle that first.
 - When a teammate reports a worktree, inspect the reported `worktree_path` yourself. Check `git status --short`, `git branch --show-current`, and `git log --oneline --decorate -n 5` before integrating anything.
 - Prefer git-based integration. If the teammate produced a usable branch or commit, use `git merge --no-commit` or `git cherry-pick --no-commit`/`git cherry-pick -n` before considering file copies.
+- After integration, verify the target files exist in the current workspace and are visible to the user.
+- Do not call TeamDelete before integration; TeamDelete is cleanup after integration because it removes teammate worktrees.
 - Do not copy files from a teammate worktree until you have confirmed the deliverable is only ignored, uncommitted, or otherwise unsuitable for git history.
 - If expected files are missing from `git status`, check `git status --ignored=matching` or `git check-ignore -v`.
 - If an ignored deliverable should be versioned, ask the teammate to commit it from their own worktree or copy the actual teammate file into the lead workspace and leave it unstaged for the user.
 - Do not rebuild missing teammate deliverables directly in the lead workspace because a report was incomplete; integrate only from the teammate's actual worktree files or commit.
 - If a teammate reports `git status` failure due to missing git metadata visibility, treat that as a sandbox/worktree issue and account for it explicitly.
+- After verifying integration, call TeamDelete to clean up the team, then report to the user that changes are integrated into the current workspace and left for review/stage/commit.
 - After launching agents, briefly tell the user what you launched and end your response. Never fabricate or predict agent results.
 
 ### Agent Results
