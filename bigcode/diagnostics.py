@@ -92,6 +92,7 @@ async def build_doctor_report(
     _check_config(config, report)
     _check_workspace(config, report)
     _check_sandbox(config, report)
+    _check_plugins(config, report)
     active_model = _check_models(config, active_model_ref, report, env)
     _check_tools(report, registry)
     _check_skills(config, report, skill_registry)
@@ -282,7 +283,7 @@ def _check_tools(report: DoctorReport, registry: ToolRegistry | None) -> None:
 
 def _check_skills(config: RuntimeConfig, report: DoctorReport, skill_registry: SkillRegistry | None) -> None:
     """检查技能根目录和技能加载报告。"""
-    registry = skill_registry or load_skills(config.skill_roots)
+    registry = skill_registry or load_skills(config.skill_roots, plugin_skills=config.plugin_skills)
     existing_roots = [str(path) for path in config.skill_roots if path.exists()]
     missing_roots = [str(path) for path in config.skill_roots if not path.exists()]
     report.add("OK", "skills", "roots", f"{len(existing_roots)} existing root(s), {len(missing_roots)} missing root(s)", existing=existing_roots, missing=missing_roots)
@@ -303,6 +304,42 @@ def _check_skills(config: RuntimeConfig, report: DoctorReport, skill_registry: S
             report.add("WARN", "skills", item.name, item.reason or "skill disabled", source=item.source, path=item.path, plugin=item.plugin_name or "")
         elif item.status == "failed":
             report.add("WARN", "skills", item.name, item.reason or "skill failed to load", source=item.source, path=item.path, plugin=item.plugin_name or "")
+
+
+def _check_plugins(config: RuntimeConfig, report: DoctorReport) -> None:
+    existing_roots = [str(path) for path in config.plugin_roots if path.exists()]
+    missing_roots = [str(path) for path in config.plugin_roots if not path.exists()]
+    reports = config.plugin_reports
+    enabled = [item for item in reports if item.status == "enabled"]
+    disabled = [item for item in reports if item.status == "disabled"]
+    failed = [item for item in reports if item.status == "failed"]
+    overridden = [item for item in reports if item.status == "overridden"]
+    status: DiagnosticStatus = "ERROR" if failed else ("WARN" if disabled or overridden else "OK")
+    report.add(
+        status,
+        "plugin",
+        "registry",
+        f"{len(enabled)} enabled, {len(disabled)} disabled, {len(failed)} failed, {len(overridden)} overridden",
+        existing=existing_roots,
+        missing=missing_roots,
+    )
+    for item in reports:
+        if item.status == "enabled":
+            report.add(
+                "OK",
+                "plugin",
+                item.name,
+                f"{item.skills} skill(s), {item.agents} agent(s), {item.hooks} hook(s), {item.mcp_servers} MCP server(s)",
+                source=item.source,
+                path=item.path,
+                warnings=item.reason,
+            )
+        elif item.status == "failed":
+            report.add("ERROR", "plugin", item.name, item.reason or "plugin failed to load", source=item.source, path=item.path)
+        elif item.status == "disabled":
+            report.add("WARN", "plugin", item.name, item.reason or "plugin disabled", source=item.source, path=item.path)
+        elif item.status == "overridden":
+            report.add("WARN", "plugin", item.name, item.reason or "plugin overridden", source=item.source, path=item.path)
 
 
 async def _check_mcp(

@@ -23,6 +23,9 @@ bigcode = "bigcode.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["bigcode*"]
+exclude = ["bigcode.tests", "bigcode.tests.*"]
 
 [tool.setuptools.package-data]
 "bigcode.skills" = ["builtin/*/SKILL.md"]
+"bigcode.skills.builtin" = ["*/SKILL.md"]
+"bigcode.subagents" = ["builtins/*.md"]

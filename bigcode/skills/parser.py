@@ -28,6 +28,7 @@ def parse_skill_file(
     source: str,
     plugin_name: str | None = None,
     name_override: str | None = None,
+    description_override: str | None = None,
 ) -> SkillDefinition:
     try:
         raw = path.read_text(encoding="utf-8")
@@ -35,10 +36,10 @@ def parse_skill_file(
         raise SkillParseError(f"Cannot read skill file {path}: {exc}") from exc
 
     meta, body = parse_frontmatter(raw)
-    _validate_meta(meta, str(path), name_override=name_override)
+    _validate_meta(meta, str(path), name_override=name_override, description_override=description_override)
 
     name = name_override or str(meta["name"])
-    description = str(meta["description"])
+    description = description_override or str(meta["description"])
     allowed_tools = _string_list(meta.get("allowedTools"))
     mode = str(meta.get("mode", "inline"))
     context = str(meta.get("context", "full"))
@@ -93,19 +94,26 @@ def parse_frontmatter(raw: str) -> tuple[dict[str, Any], str]:
     return meta, body
 
 
-def _validate_meta(meta: dict[str, Any], source: str, *, name_override: str | None = None) -> None:
+def _validate_meta(
+    meta: dict[str, Any],
+    source: str,
+    *,
+    name_override: str | None = None,
+    description_override: str | None = None,
+) -> None:
     if "name" not in meta and not name_override:
         raise SkillParseError(f"Missing required field 'name' in {source}")
-    if "description" not in meta:
-        raise SkillParseError(f"Missing required field 'description' in {source}")
 
     name = name_override or meta.get("name")
     if not isinstance(name, str) or not VALID_NAME_RE.match(name):
         raise SkillParseError(
-            f"Invalid skill name '{name}' in {source}: must be lowercase letters, digits, and hyphens, starting with a letter"
+            f"invalid skill name '{name}' in {source}: must be lowercase letters, digits, and hyphens, starting with a letter"
         )
 
-    description = meta.get("description")
+    if "description" not in meta and not description_override:
+        raise SkillParseError(f"Missing required field 'description' in {source}")
+
+    description = description_override or meta.get("description")
     if not isinstance(description, str) or not description.strip():
         raise SkillParseError(f"Invalid description in {source}: must be a non-empty string")
 

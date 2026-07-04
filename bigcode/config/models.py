@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
     from bigcode.hooks import Hook
+    from bigcode.plugin import PluginAgentEntry, PluginLoadReport, PluginSkillEntry
     from bigcode.sandbox.models import SandboxConfig
 
 
@@ -136,6 +137,10 @@ class RuntimeConfig:
     agent_roots: list[Path]
     instruction_paths: list[Path]
     plan_default_dir: Path
+    plugin_roots: list[Path] = field(default_factory=list)
+    plugin_reports: list["PluginLoadReport"] = field(default_factory=list)
+    plugin_skills: list["PluginSkillEntry"] = field(default_factory=list)
+    plugin_agents: list["PluginAgentEntry"] = field(default_factory=list)
     enable_verification_agent: bool = False
     compact: CompactConfig = field(default_factory=CompactConfig)
     sandbox_config: "SandboxConfig | None" = None

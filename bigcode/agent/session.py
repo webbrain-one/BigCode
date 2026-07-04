@@ -169,9 +169,11 @@ class AgentSession:
         self.agent_loader = AgentLoader(
             str(config.cwd),
             enable_verification=config.enable_verification_agent,
+            agent_roots=config.agent_roots,
+            plugin_agents=config.plugin_agents,
         )
         self.agent_loader.load_all()
-        self.skill_registry = load_skills(config.skill_roots)
+        self.skill_registry = load_skills(config.skill_roots, plugin_skills=config.plugin_skills)
         self.mcp_manager = McpClientManager(
             config.mcp_servers,
             enabled=config.mcp_enabled,
@@ -1212,7 +1214,7 @@ class AgentSession:
         return list(self.active_skills)
 
     def refresh_skill_registry(self) -> None:
-        self.skill_registry = load_skills(self.config.skill_roots)
+        self.skill_registry = load_skills(self.config.skill_roots, plugin_skills=self.config.plugin_skills)
 
     def unregister_skill_directory_tools(self, skill_name: str) -> list[str]:
         names = self._registered_skill_tools.pop(skill_name, [])

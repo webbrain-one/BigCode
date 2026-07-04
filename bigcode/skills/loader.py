@@ -1,13 +1,17 @@
 """技能扫描和注册逻辑。"""
 from __future__ import annotations
 
+import importlib.resources
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from bigcode.utils.jsonio import read_json_file
 
 from .models import SkillDefinition, SkillLoadReport
 from .parser import SkillParseError, parse_skill_file
+
+if TYPE_CHECKING:
+    from bigcode.plugin import PluginSkillEntry
 
 
 class SkillRegistry:
@@ -51,15 +55,60 @@ class SkillRegistry:
         return counts
 
 
-def load_skills(roots: list[Path], *, include_builtin: bool = True) -> SkillRegistry:
-    _ = include_builtin
+def load_skills(
+    roots: list[Path],
+    *,
+    include_builtin: bool = True,
+    plugin_skills: list["PluginSkillEntry"] | None = None,
+) -> SkillRegistry:
     registry = SkillRegistry()
+    _load_plugin_skill_entries(plugin_skills or [], registry)
     for root in roots:
         if not root.exists() or not root.is_dir():
             continue
         _load_plugin_manifests(root, registry)
         _load_skill_directories(root, registry)
+    if include_builtin:
+        _load_builtin_skills(registry)
     return registry
+
+
+def _load_builtin_skills(registry: SkillRegistry) -> None:
+    try:
+        builtin_root = importlib.resources.files("bigcode.skills.builtin")
+    except (ModuleNotFoundError, TypeError):
+        registry.add_report(_failed_report("builtin", "builtin", Path("bigcode.skills.builtin"), "built-in skills package is unavailable"))
+        return
+
+    for item in sorted(builtin_root.iterdir(), key=lambda child: child.name):
+        if not item.is_dir():
+            continue
+        skill_md = item / "SKILL.md"
+        if not skill_md.is_file():
+            continue
+        try:
+            with importlib.resources.as_file(skill_md) as path:
+                skill = parse_skill_file(path, source="builtin")
+        except SkillParseError as exc:
+            registry.add_report(_failed_report(item.name, "builtin", Path(str(skill_md)), str(exc)))
+            continue
+        except Exception as exc:
+            registry.add_report(_failed_report(item.name, "builtin", Path(str(skill_md)), f"{skill_md}: {exc}"))
+            continue
+        if registry.get(skill.name) is None:
+            registry.add(skill)
+
+
+def _load_plugin_skill_entries(entries: list["PluginSkillEntry"], registry: SkillRegistry) -> None:
+    for entry in entries:
+        _load_skill_file(
+            entry.path,
+            registry,
+            name_override=entry.name,
+            description_override=entry.description or entry.name or entry.plugin_name,
+            source="plugin",
+            plugin_name=entry.plugin_name,
+        )
 
 
 def _load_plugin_manifests(root: Path, registry: SkillRegistry) -> None:
@@ -113,6 +162,12 @@ def _load_plugin_manifests(root: Path, registry: SkillRegistry) -> None:
                 skill_md,
                 registry,
                 name_override=_string_value(entry.get("name")),
+                description_override=(
+                    _string_value(entry.get("description"))
+                    or _string_value(manifest.get("description"))
+                    or _string_value(entry.get("name"))
+                    or plugin_name
+                ),
                 source="plugin",
                 plugin_name=plugin_name,
             )
@@ -130,6 +185,7 @@ def _load_skill_file(
     registry: SkillRegistry,
     *,
     name_override: str | None = None,
+    description_override: str | None = None,
     source: str,
     plugin_name: str | None = None,
 ) -> None:
@@ -140,6 +196,7 @@ def _load_skill_file(
                 source=source,
                 plugin_name=plugin_name,
                 name_override=name_override,
+                description_override=description_override,
             )
         )
     except SkillParseError as exc:

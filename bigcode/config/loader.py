@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import Any
 
 from bigcode.hooks import HookConfigError, load_hooks
+from bigcode.defaults import ensure_default_resources
+from bigcode.plugin import load_plugins
 from bigcode.sandbox.models import (
     FilesystemSandboxConfig,
     NetworkSandboxConfig,
@@ -52,6 +54,7 @@ def load_runtime_config(
     team_repo_override = env.get("BIGCODE_TEAM_REPO_ROOT", "").strip()
     repo_root = Path(team_repo_override).resolve(strict=False) if team_repo_override else find_repo_root(cwd_path)
     home = Path(env.get("BIGCODE_HOME", str(Path.home() / ".bigcode"))).expanduser()
+    ensure_default_resources(home)
     team_project_state_override = env.get("BIGCODE_TEAM_PROJECT_STATE_DIR", "").strip()
     project_state_dir = (
         Path(team_project_state_override).resolve(strict=False)
@@ -84,8 +87,15 @@ def load_runtime_config(
 
     # 解析阶段不直接抛出大多数配置错误，而是收集到 errors。
     # 这样 /doctor 和启动提示可以一次性展示多个问题。
+    plugin_roots = _dedupe_paths([root / "plugin" for root in roots])
+    plugin_registry = load_plugins(plugin_roots)
+    errors.extend(plugin_registry.errors)
+
     permission_context = _parse_permissions(settings.get("permissions") or {}, errors)
-    hooks = _parse_hooks(_load_layered_hooks(roots, errors), errors)
+    raw_hooks = _load_layered_hooks(roots, errors)
+    for plugin in plugin_registry.plugins:
+        raw_hooks.extend(plugin.hooks)
+    hooks = _parse_hooks(raw_hooks, errors)
     workspace_roots = _resolve_workspace_roots(cwd_path, settings.get("workspace_roots") or [], errors)
     compact_config = _parse_compact_config(settings.get("compact") or {}, errors)
 
@@ -107,6 +117,7 @@ def load_runtime_config(
     mcp_settings = deep_merge(settings.get("bigcode", {}).get("mcp", {}) or {}, mcp_json.get("bigcode", {}).get("mcp", {}) or {})
     mcp_enabled = bool(mcp_settings.get("enabled", True))
     mcp_servers = _parse_mcp_servers(mcp_json.get("mcpServers") or {}, errors)
+    _merge_plugin_mcp_servers(mcp_servers, plugin_registry.plugins, errors)
 
     # plan.default_dir 可以写相对路径；相对路径以 cwd 为基准，方便不同项目各自保存计划。
     plan_dir = Path(settings.get("plan", {}).get("default_dir", ".bigcode/plans"))
@@ -158,6 +169,10 @@ def load_runtime_config(
         mcp_enabled=mcp_enabled,
         skill_roots=skill_roots,
         agent_roots=agent_roots,
+        plugin_roots=plugin_roots,
+        plugin_reports=plugin_registry.reports,
+        plugin_skills=[skill for plugin in plugin_registry.plugins for skill in plugin.skills],
+        plugin_agents=[agent for plugin in plugin_registry.plugins for agent in plugin.agents],
         instruction_paths=instruction_paths,
         enable_verification_agent=enable_verification_agent,
         plan_default_dir=plan_dir,
@@ -589,6 +604,15 @@ def _parse_mcp_servers(data: dict[str, Any], errors: list[str]) -> dict[str, Mcp
             continue
         out[str(name)] = McpServerConfig(name=str(name), config=cfg, enabled=bool(cfg.get("enabled", True)))
     return out
+
+
+def _merge_plugin_mcp_servers(mcp_servers: dict[str, McpServerConfig], plugins: list[Any], errors: list[str]) -> None:
+    for plugin in plugins:
+        for name, cfg in plugin.mcp_servers.items():
+            if name in mcp_servers:
+                errors.append(f"plugin {plugin.name!r}: MCP server {name!r} skipped because it is already configured")
+                continue
+            mcp_servers[name] = McpServerConfig(name=name, config=cfg, enabled=bool(cfg.get("enabled", True)))
 
 
 def _instruction_paths(home: Path, repo_root: Path, cwd: Path) -> list[Path]:

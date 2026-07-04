@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.resources
 import logging
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from bigcode.subagents.parser import AgentDef, AgentParseError, parse_agent_file
 
@@ -11,15 +12,22 @@ log = logging.getLogger(__name__)
 PROJECT_AGENTS_DIR = ".bigcode/agents"
 USER_AGENTS_DIR = "~/.bigcode/agents"
 
+if TYPE_CHECKING:
+    from bigcode.plugin import PluginAgentEntry
+
 
 class AgentLoader:
     def __init__(
         self,
         work_dir: str,
         enable_verification: bool = False,
+        agent_roots: list[Path] | None = None,
+        plugin_agents: list["PluginAgentEntry"] | None = None,
     ) -> None:
         self._work_dir = work_dir
         self._enable_verification = enable_verification
+        self._agent_roots = agent_roots
+        self._plugin_agents = plugin_agents or []
         self._agents: dict[str, AgentDef] = {}
 
     def _scan_directory(self, path: Path, source: str) -> list[AgentDef]:
@@ -83,20 +91,36 @@ class AgentLoader:
 
         return results
 
+    def _load_plugin_agents(self) -> list[AgentDef]:
+        results: list[AgentDef] = []
+        for entry in self._plugin_agents:
+            try:
+                agent_def = parse_agent_file(entry.path)
+                agent_def.source = f"plugin:{entry.plugin_name}"
+                agent_def.file_path = entry.path
+                results.append(agent_def)
+            except AgentParseError as e:
+                log.warning("Skipping plugin agent file %s: %s", entry.path, e)
+        return results
+
     def load_all(self) -> dict[str, AgentDef]:
         seen: dict[str, AgentDef] = {}
 
-        project_path = Path(self._work_dir) / PROJECT_AGENTS_DIR
-        for agent_def in self._scan_directory(project_path, "project"):
-            if agent_def.agent_type not in seen:
-                seen[agent_def.agent_type] = agent_def
-
-        user_path = Path(USER_AGENTS_DIR).expanduser()
-        for agent_def in self._scan_directory(user_path, "user"):
-            if agent_def.agent_type not in seen:
-                seen[agent_def.agent_type] = agent_def
-
         for agent_def in self._load_builtins():
+            seen[agent_def.agent_type] = agent_def
+
+        roots = self._agent_roots
+        if roots is None:
+            roots = [
+                Path(USER_AGENTS_DIR).expanduser(),
+                Path(self._work_dir) / PROJECT_AGENTS_DIR,
+            ]
+
+        for root in roots:
+            for agent_def in self._scan_directory(root, "user" if root == Path(USER_AGENTS_DIR).expanduser() else "project"):
+                seen[agent_def.agent_type] = agent_def
+
+        for agent_def in self._load_plugin_agents():
             if agent_def.agent_type not in seen:
                 seen[agent_def.agent_type] = agent_def
 
