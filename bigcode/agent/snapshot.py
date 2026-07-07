@@ -1,6 +1,6 @@
-"""保存和恢复会话快照。
+"""保存和读取会话快照缓存。
 
-学习思路：快照只保存“恢复会话需要的状态摘要”，完整对话内容保存在 transcript 的 JSONL 文件里。
+学习思路：真实 resume 以 transcript JSONL replay 为准；这里的 snapshot 主要服务列表展示和旧数据兼容。
 """
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from bigcode.utils.jsonio import read_json_file, read_jsonl, to_jsonable, write_json_file
+from bigcode.utils.jsonio import read_json_file, to_jsonable, write_json_file
 
 
 SNAPSHOT_VERSION = 2
@@ -19,9 +19,9 @@ SESSION_COUNTER_FILE = "session_counter"
 
 @dataclass
 class SessionSnapshot:
-    """可持久化的会话快照。
+    """可持久化的会话快照缓存。
 
-    它保存恢复会话需要的摘要状态，不直接保存完整消息正文。
+    它保存列表展示所需的摘要状态；真实恢复状态来自 transcript replay。
     """
     session_id: str
     cwd: str
@@ -133,11 +133,14 @@ def list_session_snapshots(project_state_dir: Path) -> list[SessionListItem]:
                 updated_at = path.stat().st_mtime
             except OSError:
                 updated_at = 0.0
+            from bigcode.context.transcript import Transcript
+
+            replayed = Transcript(path).replay()
             items[session_id] = SessionListItem(
                 session_id=session_id,
-                cwd="",
-                model=None,
-                message_count=len(read_jsonl(path)),
+                cwd=replayed.state.cwd,
+                model=replayed.state.model,
+                message_count=len(replayed.messages),
                 updated_at=updated_at,
                 transcript_path=str(path),
                 snapshot_path=None,

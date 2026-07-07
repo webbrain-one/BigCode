@@ -17,11 +17,12 @@ from bigcode.agent.events import AgentEvent, ErrorEvent, StatusEvent, StreamEven
 from bigcode.agent.snapshot import SessionSnapshot, cleanup_old_sessions, load_session_snapshot, next_session_id, save_session_snapshot
 from bigcode.config.models import ResolvedModel, RuntimeConfig
 from bigcode.context.budget import ToolBudgetState, apply_tool_result_budget
-from bigcode.context.builder import ContextBuildDeps, build_context_for_api
+from bigcode.context.builder import ContextBuildDeps, build_context_for_api, build_dynamic_attachments
 from bigcode.context.compact import ContextCompactState
 from bigcode.context.messages import (
     ApiMessage,
     AssistantMessage,
+    AttachmentMessage,
     CompactRecordMessage,
     MessageBase,
     SystemPromptSnapshotMessage,
@@ -33,7 +34,7 @@ from bigcode.context.messages import (
 )
 from bigcode.context.normalizer import tool_run_result_to_message
 from bigcode.context.system_prompt import build_environment_context, build_system_prompt
-from bigcode.context.transcript import Transcript
+from bigcode.context.transcript import SessionState, Transcript
 from bigcode.hooks import HookContext, HookEngine, LifecycleEvent
 from bigcode.mcp import McpClientManager
 from bigcode.memory import MemoryManager
@@ -95,11 +96,13 @@ class AgentSession:
         abort_event: threading.Event | None = None,
         system_instruction: str | None = None,
         is_main_thread: bool = True,
+        initial_messages: list[MessageBase] | None = None,
     ) -> None:
         """初始化会话状态。
 
         这里会尝试加载已有快照，创建工具运行器、技能注册表、MCP 管理器、transcript 和 artifact store。
         """
+        explicit_model_ref = model_ref is not None
         self.config = config
         self.persist_snapshot = persist_snapshot
         self.is_main_thread = is_main_thread
@@ -189,13 +192,17 @@ class AgentSession:
         self._memory_tasks: set[asyncio.Task[None]] = set()
         self._mcp_discovery_task: asyncio.Task[list[str]] | None = None
 
-        # transcript 是完整消息流水账，snapshot 是可快速恢复的状态摘要。
-        # 两者都保存，是为了兼顾“能恢复完整历史”和“能快速列出/恢复会话”。
+        # transcript 是唯一可 replay 的事实源；snapshot 只作为会话列表和兼容缓存。
         self.transcript = Transcript(transcript_path or config.project_state_dir / "transcripts" / f"{self.session_id}.jsonl")
+        self._last_state_metadata_payload: dict[str, Any] | None = None
         self.artifact_store = ArtifactStore(config.project_state_dir, self.session_id)
         self.team_name = snapshot.team_name if snapshot else None
         self.teammate_name = snapshot.teammate_name if snapshot else None
         self.team_role = snapshot.team_role if snapshot else None
+        if session_id and load_transcript:
+            replayed = self.transcript.replay()
+            self.messages = replayed.messages
+            self._apply_replayed_state(replayed.state, preserve_model_override=explicit_model_ref)
         self.coordinator_mode = False
         self.team_max_turns = 50
         teammate_agent_type = os.environ.get("BIGCODE_TEAM_AGENT_TYPE", "").strip() or None
@@ -218,22 +225,9 @@ class AgentSession:
         if self.team_name and self.team_role == "teammate" and not registry_provided:
             self._configure_teammate_registry(teammate_agent_type)
         if session_id and load_transcript:
-            self.messages = self.transcript.load()
             self._inject_resume_gap_reminder()
             self._inject_resume_memory_context()
-        prompt_snapshot = next(
-            (message for message in self.messages if isinstance(message, SystemPromptSnapshotMessage)),
-            None,
-        )
-        if prompt_snapshot:
-            self.system_prompt = prompt_snapshot.prompt
-            self._inject_runtime_environment_update_if_needed(prompt_snapshot)
-        elif snapshot and snapshot.system_prompt:
-            self.system_prompt = snapshot.system_prompt
-            prompt_snapshot = SystemPromptSnapshotMessage(self.system_prompt)
-            self.messages.append(prompt_snapshot)
-            self.transcript.append(prompt_snapshot)
-        else:
+        if initial_messages is not None:
             self.system_prompt = build_system_prompt(
                 cwd=self.runtime_config.cwd,
                 repo_root=self.config.repo_root,
@@ -243,23 +237,44 @@ class AgentSession:
                 permission_mode=self.permission_context.mode,
                 memory_content=self.memory_manager.load_index_for_prompt() if self.memory_manager else "",
             ).render()
-            if self.coordinator_mode:
-                pass
-            prompt_snapshot = SystemPromptSnapshotMessage(self.system_prompt)
-            self.messages.append(prompt_snapshot)
-            self.transcript.append(prompt_snapshot)
-            environment = UserMessage(
-                build_environment_context(
-                    config=self.runtime_config,
-                    registry=self.registry,
-                    model_ref=self.model_ref,
-                    capabilities=self._capabilities(),
-                ),
-                is_meta=True,
-                origin="environment",
+            self.append_messages(initial_messages, save_snapshot=False)
+        else:
+            prompt_snapshot = next(
+                (message for message in self.messages if isinstance(message, SystemPromptSnapshotMessage)),
+                None,
             )
-            self.messages.append(environment)
-            self.transcript.append(environment)
+            if prompt_snapshot:
+                self.system_prompt = prompt_snapshot.prompt
+                self._inject_runtime_environment_update_if_needed(prompt_snapshot)
+            elif snapshot and snapshot.system_prompt:
+                self.system_prompt = snapshot.system_prompt
+                prompt_snapshot = SystemPromptSnapshotMessage(self.system_prompt)
+                self.append_message(prompt_snapshot, save_snapshot=False)
+            else:
+                self.system_prompt = build_system_prompt(
+                    cwd=self.runtime_config.cwd,
+                    repo_root=self.config.repo_root,
+                    tool_names=[tool.name for tool in self.registry.list_tools()],
+                    instruction_paths=self.config.instruction_paths,
+                    role_instruction=system_instruction,
+                    permission_mode=self.permission_context.mode,
+                    memory_content=self.memory_manager.load_index_for_prompt() if self.memory_manager else "",
+                ).render()
+                if self.coordinator_mode:
+                    pass
+                prompt_snapshot = SystemPromptSnapshotMessage(self.system_prompt)
+                self.append_message(prompt_snapshot, save_snapshot=False)
+                environment = UserMessage(
+                    build_environment_context(
+                        config=self.runtime_config,
+                        registry=self.registry,
+                        model_ref=self.model_ref,
+                        capabilities=self._capabilities(),
+                    ),
+                    is_meta=True,
+                    origin="environment",
+                )
+                self.append_message(environment, save_snapshot=False)
         self._active_skill_message_uuid: str | None = None
         self._registered_skill_tools: dict[str, list[str]] = {}
         self._refresh_active_skill_message(save_snapshot=False)
@@ -303,8 +318,7 @@ class AgentSession:
             is_meta=True,
             origin="runtime-environment",
         )
-        self.messages.append(update)
-        self.transcript.append(update)
+        self.append_message(update)
 
     @property
     def model(self) -> ResolvedModel:
@@ -385,6 +399,44 @@ class AgentSession:
             extra_allow_read=extra_allow_read,
         )
 
+    def _apply_replayed_state(self, state: SessionState, *, preserve_model_override: bool) -> None:
+        """Apply metadata replayed from the single transcript JSONL file."""
+        seen = state.seen_metadata_types
+        if "model_set" in seen and state.model and not preserve_model_override:
+            self.model_ref = state.model
+        if "task_list_id_set" in seen and state.task_list_id:
+            self.task_list_id = state.task_list_id
+        if "permission_mode_set" in seen and state.permission_mode in {"default", "acceptEdits", "plan", "bypassPermissions", "dontAsk", "auto"}:
+            self.permission_context.mode = state.permission_mode
+        if "cwd_set" in seen and state.cwd:
+            include_workspace_root = Path(state.cwd).resolve(strict=False) != self.config.cwd.resolve(strict=False)
+            self.set_effective_cwd(Path(state.cwd), include_workspace_root=include_workspace_root, save_snapshot=False)
+        if "active_skills_set" in seen:
+            self.active_skills = dict(state.active_skills)
+        if "loaded_skill_added" in seen:
+            self.loaded_skills = set(state.loaded_skills)
+        if "last_verification_set" in seen:
+            self.last_verification = dict(state.last_verification) if state.last_verification else None
+        if "tool_budget_state_set" in seen:
+            self.tool_budget_state = ToolBudgetState(
+                seen_ids=set(state.tool_budget_seen_ids),
+                replacements=dict(state.tool_budget_replacements),
+            )
+        if "read_file_state_snapshot" in seen:
+            self.read_file_state = ReadFileState.from_snapshot(state.read_file_snapshots)
+        if "compact_state_set" in seen:
+            self.compact_state = ContextCompactState(
+                turn_index=state.compact_turn_index,
+                step_index=state.compact_step_index,
+                snip_applied_turn=state.compact_snip_applied_turn,
+                auto_compact_failures=state.compact_auto_failures,
+            )
+        if "team_state_set" in seen:
+            self.team_name = state.team_name
+            self.teammate_name = state.teammate_name
+            self.team_role = state.team_role
+        self._refresh_runtime_and_sandbox()
+
     def set_effective_cwd(
         self,
         cwd: Path,
@@ -412,8 +464,7 @@ class AgentSession:
                 is_meta=True,
                 origin="worktree-context",
             )
-            self.messages.append(note)
-            self.transcript.append(note)
+            self.append_message(note, save_snapshot=False)
         if save_snapshot:
             self._save_snapshot()
 
@@ -508,11 +559,11 @@ class AgentSession:
         self.compact_state.turn_index += 1
         if prompt:
             user_msg = UserMessage(prompt)
-            self.messages.append(user_msg)
-            self._append_transcript(user_msg)
+            self.append_message(user_msg)
         await self._run_hook_event(LifecycleEvent.TURN_START.value, message=prompt)
         assistant_text = ""
         tool_results: list[Any] = []
+        injected_plan_reminders: set[tuple[str, str, str]] = set()
         consecutive_unknown_tools = 0
         turn_completed = False
         try:
@@ -524,6 +575,17 @@ class AgentSession:
                 self._inject_team_notifications()
                 await self._run_hook_event(LifecycleEvent.PRE_SEND.value, message=prompt)
                 hook_prompt_messages = self.hook_engine.get_prompt_messages()
+                dynamic_deps = self._context_build_deps(hook_prompt_messages)
+                for attachment in build_dynamic_attachments(dynamic_deps):
+                    if not self._should_append_dynamic_attachment(attachment):
+                        continue
+                    dedupe_key = (attachment.type, attachment.source, attachment.text)
+                    if attachment.type == "plan_mode" and dedupe_key in injected_plan_reminders:
+                        continue
+                    if attachment.type == "plan_mode":
+                        injected_plan_reminders.add(dedupe_key)
+                    attachment_msg = AttachmentMessage(attachment)
+                    self.append_message(attachment_msg)
 
                 # 每一步请求模型前都重新构建上下文，因为上一轮工具结果、动态提醒、
                 # Plan Mode 状态等都可能刚刚变化。
@@ -533,28 +595,10 @@ class AgentSession:
                     self.tool_budget_state,
                     self.artifact_store,
                 )
+                self._append_session_state_metadata()
                 built = await build_context_for_api(
                     budgeted_messages,
-                    ContextBuildDeps(
-                        session_id=self.session_id,
-                        cwd=self.effective_cwd,
-                        instruction_paths=self.config.instruction_paths,
-                        tool_names=[tool.name for tool in self.registry.list_tools()],
-                        permission_mode=self.permission_context.mode,
-                        plan_mode_state=self.plan_state,
-                        capabilities=self._capabilities(),
-                        capability_index_sessions=self._capability_index_sessions,
-                        hook_prompt_messages=hook_prompt_messages,
-                        system_prompt=self.system_prompt,
-                        compact_config=self.config.compact,
-                        compact_state=self.compact_state,
-                        context_window=self.model.context_window or 128000,
-                        tool_schemas=self.registry.schemas_for_model(),
-                        summary_callback=self._summarize_context,
-                        is_main_thread=self.is_main_thread,
-                        protocol=self.model.protocol,
-                        project_state_dir=str(self.config.project_state_dir),
-                    ),
+                    self._context_build_deps([]),
                 )
                 yield StatusEvent(
                     session_id=self.session_id,
@@ -567,47 +611,18 @@ class AgentSession:
                         "blocked": built.compact_result.blocked,
                     },
                 )
-                if built.compact_result.auto_compacted:
-                    # 硬重置：结束旧会话，用新 session_id 开启新会话。
-                    # continuation 文本是 projected 中的唯一一条消息。
-                    self._save_snapshot()
-                    old_session_id = self.session_id
-                    self.session_id = next_session_id(self.config.project_state_dir)
-                    self.transcript = Transcript(
-                        self.config.project_state_dir / "transcripts" / f"{self.session_id}.jsonl"
+                self._append_compact_records(built.compact_result.records_to_append)
+                if built.compact_result.blocked:
+                    message = (
+                        "Context is too large after compaction "
+                        f"({built.compact_result.utilization_after:.1%} of the model context window)."
                     )
-                    self.artifact_store = ArtifactStore(self.config.project_state_dir, self.session_id)
-                    self.task_list_id = self.session_id
-
-                    self.messages = [
-                        SystemPromptSnapshotMessage(self.system_prompt),
-                        *built.compact_result.projected_messages,
-                    ]
-                    for msg in self.messages:
-                        self.transcript.append(msg)
-
-                    self.compact_state = ContextCompactState()
-                    self.tool_budget_state = ToolBudgetState()
-
-                    self._save_snapshot()
                     yield StatusEvent(
                         session_id=self.session_id,
-                        status="session_reset",
-                        metadata={"old_session_id": old_session_id},
+                        status="context_compaction_blocked",
+                        metadata={"step": step, "tokens_before": built.compact_result.tokens_before, "tokens_after": built.compact_result.tokens_after},
                     )
-                else:
-                    self._append_compact_records(built.compact_result.records_to_append)
-                    if built.compact_result.blocked:
-                        message = (
-                            "Context is too large after compaction "
-                            f"({built.compact_result.utilization_after:.1%} of the model context window)."
-                        )
-                        yield StatusEvent(
-                            session_id=self.session_id,
-                            status="context_compaction_blocked",
-                            metadata={"step": step, "tokens_before": built.compact_result.tokens_before, "tokens_after": built.compact_result.tokens_after},
-                        )
-                        raise RuntimeError(message)
+                    raise RuntimeError(message)
 
                 assistant: AssistantMessage | None = None
                 async for item in self._request_model_stream(
@@ -624,8 +639,7 @@ class AgentSession:
 
                 yield StatusEvent(session_id=self.session_id, status="model_response_completed", metadata={"step": step})
                 await self._run_hook_event(LifecycleEvent.POST_RECEIVE.value, message=text_from_blocks(assistant.content))
-                self.messages.append(assistant)
-                self._append_transcript(assistant)
+                self.append_message(assistant)
                 text = text_from_blocks(assistant.content)
                 if text:
                     assistant_text = text
@@ -658,8 +672,7 @@ class AgentSession:
                     tool_results.extend(step_results)
                     for result in step_results:
                         result_msg = tool_run_result_to_message(result)
-                        self.messages.append(result_msg)
-                        self._append_transcript(result_msg)
+                        self.append_message(result_msg)
                     self._schedule_memory_extraction()
                     await self._run_hook_event(LifecycleEvent.TURN_END.value, message=assistant_text)
                     turn_completed = True
@@ -668,8 +681,7 @@ class AgentSession:
                 tool_results.extend(step_results)
                 for result in step_results:
                     result_msg = tool_run_result_to_message(result)
-                    self.messages.append(result_msg)
-                    self._append_transcript(result_msg)
+                    self.append_message(result_msg)
                 if consecutive_unknown_tools >= 3:
                     message = "Stopping turn after 3 consecutive unknown tool calls."
                     yield ErrorEvent(
@@ -760,12 +772,6 @@ class AgentSession:
         initial_messages: list[MessageBase] | None = None,
     ) -> dict[str, Any]:
         """Run a subagent in the foreground until it finishes or is adopted."""
-        restore_parent_messages = None
-        if not is_background and len(self.messages) == 2 and isinstance(self.messages[0], SystemPromptSnapshotMessage):
-            second = self.messages[1]
-            if isinstance(second, UserMessage) and second.is_meta and second.origin == "environment":
-                restore_parent_messages = [self.messages[0]]
-
         running = await self.start_running_subagent(
             definition,
             prompt,
@@ -776,15 +782,11 @@ class AgentSession:
             abort_event=abort_event,
             initial_messages=initial_messages,
         )
-        try:
-            return await self._consume_running_subagent_foreground(
-                running,
-                definition,
-                description=prompt.strip()[:120],
-            )
-        finally:
-            if restore_parent_messages is not None:
-                self.messages = restore_parent_messages
+        return await self._consume_running_subagent_foreground(
+            running,
+            definition,
+            description=prompt.strip()[:120],
+        )
 
     async def start_running_subagent(
         self,
@@ -826,13 +828,9 @@ class AgentSession:
             abort_event=child_abort_event,
             system_instruction=definition.system_prompt,
             is_main_thread=False,
+            initial_messages=initial_messages,
         )
         self._configure_child_subagent(child, definition)
-        if initial_messages is not None:
-            child.messages = initial_messages
-            child.transcript = Transcript(transcript_path)
-            for message in child.messages:
-                child.transcript.append(message)
 
         return self._make_running_subagent(
             definition,
@@ -862,6 +860,11 @@ class AgentSession:
         worktree_notice = build_worktree_notice(str(self.effective_cwd), wt.path)
         child_prompt = f"{worktree_notice}\n\n{prompt}"
         transcript_path = sidechain_transcript_path or self.config.project_state_dir / "transcripts" / f"{child_agent_id}.jsonl"
+        child_initial_messages = (
+            [*initial_messages, UserMessage(worktree_notice, is_meta=True, origin="worktree")]
+            if initial_messages is not None
+            else None
+        )
 
         child_config = _config_with_runtime_paths(self.config, Path(wt.path), [Path(wt.path)])
         child_abort_event = abort_event or (threading.Event() if is_background else self.abort_event)
@@ -877,15 +880,11 @@ class AgentSession:
             abort_event=child_abort_event,
             system_instruction=definition.system_prompt,
             is_main_thread=False,
+            initial_messages=child_initial_messages,
         )
         child.worktree_manager = self.worktree_manager
         child.set_effective_cwd(Path(wt.path), include_workspace_root=True, save_snapshot=False)
         self._configure_child_subagent(child, definition)
-        if initial_messages is not None:
-            child.messages = [*initial_messages, UserMessage(worktree_notice, is_meta=True, origin="worktree")]
-            child.transcript = Transcript(transcript_path)
-            for message in child.messages:
-                child.transcript.append(message)
 
         async def transform_turn_completed(event: TurnCompleted) -> TurnCompleted:
             cleanup = await self.worktree_manager.auto_cleanup(wt_name, wt.head_commit)
@@ -1092,8 +1091,7 @@ class AgentSession:
         for task in self.task_manager.poll_completed():
             notification = format_task_notification(task)
             message = UserMessage(notification, is_meta=True, origin="task-notification")
-            self.messages.append(message)
-            self.transcript.append(message)
+            self.append_message(message, save_snapshot=False)
             injected = True
         if injected:
             self._save_snapshot()
@@ -1103,8 +1101,7 @@ class AgentSession:
         if self.team_role == "lead":
             for notification in self.team_manager.drain_lead_mailbox():
                 message = UserMessage(notification, is_meta=True, origin="team-notification")
-                self.messages.append(message)
-                self.transcript.append(message)
+                self.append_message(message, save_snapshot=False)
                 injected = True
         elif self.team_name and self.teammate_name:
             mailbox = self.team_manager.get_mailbox(self.team_name)
@@ -1117,8 +1114,7 @@ class AgentSession:
                     parts.append("</team-notification>")
                     notification = "\n".join(parts)
                     message = UserMessage(notification, is_meta=True, origin="team-mailbox")
-                    self.messages.append(message)
-                    self.transcript.append(message)
+                    self.append_message(message, save_snapshot=False)
                     injected = True
         if injected:
             self._save_snapshot()
@@ -1276,18 +1272,66 @@ class AgentSession:
         }
         self._save_snapshot()
 
-    def _append_transcript(self, message: MessageBase) -> None:
-        """把消息追加到 transcript，并顺手保存快照。"""
-        self.transcript.append(message)
-        self._save_snapshot()
+    def append_message(self, message: MessageBase, *, save_snapshot: bool = True) -> None:
+        """Append one message to the transcript first, then memory.
+
+        The transcript is the durable source of truth. If the write fails, the
+        in-memory message list is left unchanged.
+        """
+        self.transcript.append_message(message)
+        self.messages.append(message)
+        if save_snapshot:
+            self._save_snapshot()
+
+    def append_messages(self, messages: list[MessageBase], *, save_snapshot: bool = True) -> None:
+        """Append a batch of messages through the same durable path."""
+        if not messages:
+            return
+        for message in messages:
+            self.append_message(message, save_snapshot=False)
+        if save_snapshot:
+            self._save_snapshot()
 
     def _append_compact_records(self, records: list[CompactRecordMessage]) -> None:
         """把本轮新生成的压缩事件追加到 UI Context 和 transcript。"""
-        for record in records:
-            self.messages.append(record)
-            self.transcript.append(record)
-        if records:
-            self._save_snapshot()
+        self.append_messages(records)
+
+    def _context_build_deps(self, hook_prompt_messages: list[str]) -> ContextBuildDeps:
+        return ContextBuildDeps(
+            session_id=self.session_id,
+            cwd=self.effective_cwd,
+            instruction_paths=self.config.instruction_paths,
+            tool_names=[tool.name for tool in self.registry.list_tools()],
+            permission_mode=self.permission_context.mode,
+            plan_mode_state=self.plan_state,
+            active_skills=dict(self.active_skills),
+            team_name=self.team_name,
+            team_role=self.team_role,
+            capabilities=self._capabilities(),
+            capability_index_sessions=self._capability_index_sessions,
+            hook_prompt_messages=hook_prompt_messages,
+            system_prompt=self.system_prompt,
+            compact_config=self.config.compact,
+            compact_state=self.compact_state,
+            context_window=self.model.context_window or 128000,
+            tool_schemas=self.registry.schemas_for_model(),
+            summary_callback=self._summarize_context,
+            is_main_thread=self.is_main_thread,
+            protocol=self.model.protocol,
+            project_state_dir=str(self.config.project_state_dir),
+        )
+
+    def _should_append_dynamic_attachment(self, attachment: Any) -> bool:
+        if str(getattr(attachment, "text", "")).strip():
+            return True
+        key = (getattr(attachment, "type", ""), getattr(attachment, "source", ""))
+        for message in reversed(self.messages):
+            if not isinstance(message, AttachmentMessage):
+                continue
+            if (message.attachment.type, message.attachment.source) != key:
+                continue
+            return bool(message.attachment.text.strip())
+        return False
 
     def _inject_resume_gap_reminder(self) -> None:
         """提醒模型恢复旧会话时重新验证磁盘状态。"""
@@ -1305,8 +1349,7 @@ class AgentSession:
             is_meta=True,
             origin="resume",
         )
-        self.messages.append(reminder)
-        self.transcript.append(reminder)
+        self.append_message(reminder, save_snapshot=False)
 
     def _inject_resume_memory_context(self) -> None:
         """Add current long-term memory index when resuming a frozen prompt."""
@@ -1325,8 +1368,7 @@ class AgentSession:
             is_meta=True,
             origin="memory",
         )
-        self.messages.append(message)
-        self.transcript.append(message)
+        self.append_message(message, save_snapshot=False)
 
     def _schedule_memory_extraction(self) -> None:
         """Run long-term memory extraction in the background after a completed turn."""
@@ -1418,8 +1460,42 @@ class AgentSession:
                 return match.group(1).strip()
         return full_text
 
+    def _state_metadata_payload(self) -> dict[str, Any]:
+        return {
+            "session_id": self.session_id,
+            "cwd": str(self.effective_cwd),
+            "repo_root": str(self.config.repo_root),
+            "model": self.model_ref,
+            "permission_mode": self.permission_context.mode,
+            "task_list_id": self.task_list_id,
+            "read_file_snapshots": self.read_file_state.to_snapshot(),
+            "loaded_skills": sorted(self.loaded_skills),
+            "active_skills": dict(self.active_skills),
+            "last_verification": self.last_verification,
+            "compact_auto_failures": self.compact_state.auto_compact_failures,
+            "compact_turn_index": self.compact_state.turn_index,
+            "compact_step_index": self.compact_state.step_index,
+            "compact_snip_applied_turn": self.compact_state.snip_applied_turn,
+            "tool_budget_seen_ids": sorted(self.tool_budget_state.seen_ids),
+            "tool_budget_replacements": dict(self.tool_budget_state.replacements),
+            "team_name": self.team_name,
+            "teammate_name": self.teammate_name,
+            "team_role": self.team_role,
+        }
+
+    def _append_session_state_metadata(self) -> None:
+        transcript = getattr(self, "transcript", None)
+        if transcript is None:
+            return
+        payload = self._state_metadata_payload()
+        if payload == self._last_state_metadata_payload:
+            return
+        transcript.append_metadata("session_state_snapshot", payload)
+        self._last_state_metadata_payload = payload
+
     def _save_snapshot(self) -> None:
-        """把可恢复会话需要的状态写入 sessions/<id>.json。"""
+        """Persist recoverable state to transcript metadata and snapshot cache."""
+        self._append_session_state_metadata()
         if not self.persist_snapshot:
             return
         save_session_snapshot(
@@ -1449,63 +1525,11 @@ class AgentSession:
         )
 
     def _refresh_active_skill_message(self, *, save_snapshot: bool = True) -> None:
-        self.messages = [
-            msg
-            for msg in self.messages
-            if not (isinstance(msg, UserMessage) and msg.is_meta and msg.origin == "active_skills")
-        ]
-        if self.active_skills:
-            parts = ["## Active Skills"]
-            for name, body in self.active_skills.items():
-                parts.append(f"\n### Skill: {name}\n")
-                parts.append(body)
-            message = UserMessage("\n".join(parts), is_meta=True, origin="active_skills")
-            self.messages.append(message)
-            self._active_skill_message_uuid = message.uuid
+        self._active_skill_message_uuid = None
         if save_snapshot:
             self._save_snapshot()
 
     def _inject_team_workflow_reminder(self, *, save_snapshot: bool = True) -> None:
-        self.messages = [
-            msg
-            for msg in self.messages
-            if not (isinstance(msg, UserMessage) and msg.is_meta and msg.origin == "team-workflow")
-        ]
-        if self.team_name and self.team_role == "lead":
-            message = UserMessage(
-                (
-                    "<team-workflow>\n"
-                    f"You are the lead of AgentTeam '{self.team_name}'.\n"
-                    "Spawn teammates with Agent using both team_name and name.\n"
-                    "Agent without team_name is a one-shot subAgent, not a teammate.\n"
-                    "Coordinate teammates with SendMessage and <team-notification> reminders.\n"
-                    "Teammates may go idle after a turn; wake them with SendMessage.\n"
-                    "The user does not care about worktrees, branches, or AgentTeam internals; the user can only see final results that are integrated into your current workspace.\n"
-                    "A teammate worktree path, commit table, or branch name is internal coordination detail, not final delivery unless you are explaining a failure.\n"
-                    "Teammates deliver through their own worktrees and MUST commit any deliverable that should enter the user's result; the final staging and commit in the lead workspace belong to the user.\n"
-                    "As lead, integrate only: do not run `git add`, `git commit`, `git config`, or `git push` in the lead workspace.\n"
-                    "After a teammate reports `status=completed` and is idle, your default next step is Bash-based integration into the current workspace, not summarizing and not TeamDelete.\n"
-                    "Before integration, check the lead workspace with `git status --short`; if a merge, rebase, cherry-pick, or dirty state blocks integration, explain and handle that first.\n"
-                    "When a teammate reports a worktree, inspect the reported worktree_path first and check `git status --short`, `git branch --show-current`, and `git log --oneline --decorate -n 5` before integrating anything.\n"
-                    "Prefer git-based integration: if the teammate produced a usable branch or commit, use `git merge --no-commit` or `git cherry-pick --no-commit`/`git cherry-pick -n` before considering any file copy.\n"
-                    "After integration, verify the target files exist in your current workspace and are visible to the user.\n"
-                    "Do not call TeamDelete before integration; TeamDelete is cleanup after integration because it removes teammate worktrees.\n"
-                    "Do not copy files from a teammate worktree until you have confirmed there is no usable branch or commit to integrate.\n"
-                    "If expected deliverables do not appear in git status, check `git status --ignored=matching` or `git check-ignore -v`.\n"
-                    "If an ignored deliverable should be versioned, ask the teammate to commit it from their own worktree or copy the actual teammate file into the lead workspace and leave it unstaged for the user.\n"
-                    "Only fall back to file copies for ignored or uncommitted deliverables, or for outputs that clearly should not enter git history.\n"
-                    "Do not rebuild missing teammate deliverables directly in the lead workspace because a report was incomplete; integrate only from the teammate's actual worktree files or commit.\n"
-                    "If a teammate reports that `git status` failed because git metadata was not visible, treat that as a sandbox or worktree visibility problem and account for it explicitly.\n"
-                    "After verifying integration, call TeamDelete to clean up the team, then report to the user that changes are integrated into the current workspace and left for review/stage/commit.\n"
-                    "Do not use TaskOutput or TaskStop for teammates; those tools only manage background subAgents.\n"
-                    "Do not use shell sleep loops, transcript tailing, tmux/ps polling, or manual mailbox checks as the primary control flow.\n"
-                    "Assign work using repo-relative paths inside each teammate's worktree. Avoid absolute paths from the lead workspace.\n"
-                    "</team-workflow>"
-                ),
-                is_meta=True,
-                origin="team-workflow",
-            )
-            self.messages.append(message)
         if save_snapshot:
             self._save_snapshot()
 

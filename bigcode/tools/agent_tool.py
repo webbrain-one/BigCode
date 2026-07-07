@@ -361,24 +361,10 @@ class AgentTool(BaseTool[AgentToolInput, dict]):
         mailbox = team_manager.get_mailbox(input.team_name)
         mailbox_dir = str(mailbox._base_dir) if mailbox else ""
 
-        child_config = self._clone_config_for_paths(session, Path(wt.path), [Path(wt.path)])
-        child = AgentSession(
-            child_config,
-            session_id=agent_id,
-            model_ref=_resolve_model_ref(input.model, definition.model, session.model_ref),
-            registry=teammate_registry,
-            non_interactive=True,
-            abort_event=threading.Event(),
-            system_instruction=instructions,
-            is_main_thread=False,
+        child_config = replace(
+            self._clone_config_for_paths(session, Path(wt.path), [Path(wt.path)]),
+            permission_context=replace(session.permission_context, mode="auto"),
         )
-        child.worktree_manager = worktree_manager
-        child.set_effective_cwd(Path(wt.path), include_workspace_root=True, save_snapshot=False)
-        child.permission_context.mode = "auto"
-        child.task_list_id = f"team:{input.team_name}"
-        child.team_name = input.team_name
-        child.teammate_name = teammate_name
-        child.team_role = "teammate"
 
         child_system_prompt = build_system_prompt(
             cwd=child_config.cwd,
@@ -391,20 +377,38 @@ class AgentTool(BaseTool[AgentToolInput, dict]):
         ).render()
 
         worktree_notice = build_worktree_notice(str(session.effective_cwd), wt.path)
-        child.messages = [
+        child_initial_messages = [
             SystemPromptSnapshotMessage(child_system_prompt),
             UserMessage(
                 build_environment_context(
                     config=child_config,
                     registry=teammate_registry,
-                    model_ref=child.model_ref,
-                    capabilities=getattr(child, "_capabilities", lambda: {})() or {},
+                    model_ref=_resolve_model_ref(input.model, definition.model, session.model_ref),
+                    capabilities=getattr(session, "_capabilities", lambda: [])() or [],
                 ),
                 is_meta=True,
                 origin="environment",
             ),
             UserMessage(worktree_notice, is_meta=True, origin="worktree"),
         ]
+        child = AgentSession(
+            child_config,
+            session_id=agent_id,
+            model_ref=_resolve_model_ref(input.model, definition.model, session.model_ref),
+            registry=teammate_registry,
+            non_interactive=True,
+            abort_event=threading.Event(),
+            system_instruction=instructions,
+            is_main_thread=False,
+            initial_messages=child_initial_messages,
+        )
+        child.worktree_manager = worktree_manager
+        child.set_effective_cwd(Path(wt.path), include_workspace_root=True, save_snapshot=False)
+        child.task_list_id = f"team:{input.team_name}"
+        child.team_name = input.team_name
+        child.teammate_name = teammate_name
+        child.team_role = "teammate"
+        child._save_snapshot()
 
         from bigcode.teams.spawn_inprocess import spawn_inprocess_teammate
 

@@ -52,6 +52,8 @@ def _normalize_messages_for_anthropic(system_prompt: str, messages: list[Message
     pending_tool_use_ids: set[str] = set()
     for msg in _reorder_attachments_for_api(messages):
         if isinstance(msg, AttachmentMessage):
+            if not msg.attachment.text.strip():
+                continue
             msg = attachment_to_user_message(msg.attachment)
         if isinstance(msg, UserMessage):
             blocks: list[dict[str, Any]] = []
@@ -119,6 +121,8 @@ def _normalize_messages_for_openai(system_prompt: str, messages: list[MessageBas
 
     for msg in _reorder_attachments_for_api(messages):
         if isinstance(msg, AttachmentMessage):
+            if not msg.attachment.text.strip():
+                continue
             msg = attachment_to_user_message(msg.attachment)
         if isinstance(msg, UserMessage):
             text_parts: list[str] = []
@@ -178,7 +182,7 @@ def _normalize_messages_for_openai(system_prompt: str, messages: list[MessageBas
             flush_assistant_text()
         elif isinstance(msg, ContextSummaryMessage):
             result.append({"role": "user", "content": wrap_system_reminder(msg.summary)})
-    return result
+    return _merge_openai_adjacent_users(result)
 
 
 def tool_run_result_to_message(result: ToolRunResult[Any]) -> UserMessage:
@@ -280,3 +284,19 @@ def _hoist_tool_result_blocks(blocks: list[dict[str, Any]]) -> list[dict[str, An
     tool_results = [block for block in blocks if block.get("type") == "tool_result"]
     others = [block for block in blocks if block.get("type") != "tool_result"]
     return [*tool_results, *others]
+
+
+def _merge_openai_adjacent_users(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    merged: list[dict[str, Any]] = []
+    for msg in messages:
+        if (
+            merged
+            and msg.get("role") == "user"
+            and merged[-1].get("role") == "user"
+            and isinstance(msg.get("content"), str)
+            and isinstance(merged[-1].get("content"), str)
+        ):
+            merged[-1]["content"] = f"{merged[-1]['content']}\n{msg['content']}"
+        else:
+            merged.append(msg)
+    return merged

@@ -67,6 +67,9 @@ class ContextBuildDeps:
     tool_names: list[str]
     permission_mode: str = "default"
     plan_mode_state: object | None = None
+    active_skills: dict[str, str] = field(default_factory=dict)
+    team_name: str | None = None
+    team_role: str | None = None
     capabilities: list[str] = field(default_factory=list)
     capability_index_sessions: set[str] = field(default_factory=set)
     hook_prompt_messages: list[str] = field(default_factory=list)
@@ -94,10 +97,8 @@ class ContextBuildResult:
 async def build_context_for_api(messages: list[MessageBase], deps: ContextBuildDeps) -> ContextBuildResult:
     """构建模型请求上下文的主入口。
 
-    它先重建动态附件预算，再压缩历史，最后使用冻结的 system prompt 转换 API 消息。
+    它先压缩已持久化的消息流，最后使用冻结的 system prompt 转换 API 消息。
     """
-    attachments = _build_dynamic_attachments(deps)
-    attachment_messages = [AttachmentMessage(att) for att in attachments]
     compact_result = await apply_context_compact(
         messages,
         CompactDeps(
@@ -106,7 +107,6 @@ async def build_context_for_api(messages: list[MessageBase], deps: ContextBuildD
             context_window=deps.context_window,
             system_prompt=deps.system_prompt,
             tool_schemas=deps.tool_schemas,
-            extra_context_messages=attachment_messages,
             is_main_thread=deps.is_main_thread,
             summarize=deps.summary_callback,
             session_id=deps.session_id,
@@ -116,17 +116,23 @@ async def build_context_for_api(messages: list[MessageBase], deps: ContextBuildD
 
     # compact_result.projected_messages 是本次模型请求真正使用的消息历史；
     # 不一定等于 self.messages，因为可能已经被压缩过。
-    context_messages = list(compact_result.projected_messages)
-    context_messages.extend(attachment_messages)
+    context_messages = _apply_latest_attachment_semantics(list(compact_result.projected_messages))
+    attachments = [
+        message.attachment
+        for message in context_messages
+        if isinstance(message, AttachmentMessage)
+    ]
 
     # 最后一步才把内部消息转 API 格式，这样前面的提醒/compact 都能使用内部结构。
     api_messages = normalize_messages_for_api(deps.system_prompt, context_messages, protocol=deps.protocol)
     return ContextBuildResult(deps.system_prompt, context_messages, api_messages, compact_result, attachments)
 
 
-def _build_dynamic_attachments(deps: ContextBuildDeps) -> list[Attachment]:
+def build_dynamic_attachments(deps: ContextBuildDeps) -> list[Attachment]:
     attachments: list[Attachment] = []
     attachments.extend(_plan_mode_attachments(deps))
+    attachments.append(_active_skills_attachment(deps))
+    attachments.append(_team_workflow_attachment(deps))
     capability_attachment = _capability_index_attachment(deps)
     if capability_attachment:
         attachments.append(capability_attachment)
@@ -136,6 +142,77 @@ def _build_dynamic_attachments(deps: ContextBuildDeps) -> list[Attachment]:
         if message
     )
     return attachments
+
+
+_SINGLETON_ATTACHMENT_TYPES = {
+    "active_skills",
+    "team_workflow",
+    "plan_mode",
+    "plan_mode_exit",
+    "capability_index",
+}
+
+
+def _apply_latest_attachment_semantics(messages: list[MessageBase]) -> list[MessageBase]:
+    """Keep append-only attachments in history while projecting current runtime state."""
+    seen: set[tuple[str, str]] = set()
+    kept_reversed: list[MessageBase] = []
+    for message in reversed(messages):
+        if isinstance(message, AttachmentMessage) and message.attachment.type in _SINGLETON_ATTACHMENT_TYPES:
+            key = (message.attachment.type, message.attachment.source)
+            if key in seen:
+                continue
+            seen.add(key)
+            if not message.attachment.text.strip():
+                continue
+        kept_reversed.append(message)
+    kept_reversed.reverse()
+    return kept_reversed
+
+
+def _active_skills_attachment(deps: ContextBuildDeps) -> Attachment:
+    if not deps.active_skills:
+        return Attachment(type="active_skills", text="", source="ActiveSkills", metadata={"active": False})
+    parts = ["## Active Skills"]
+    for name, body in deps.active_skills.items():
+        parts.append(f"\n### Skill: {name}\n")
+        parts.append(body)
+    return Attachment(type="active_skills", text="\n".join(parts), source="ActiveSkills", metadata={"active": True})
+
+
+def _team_workflow_attachment(deps: ContextBuildDeps) -> Attachment:
+    if not (deps.team_name and deps.team_role == "lead"):
+        return Attachment(type="team_workflow", text="", source="TeamWorkflow", metadata={"active": False})
+    text = (
+        "<team-workflow>\n"
+        f"You are the lead of AgentTeam '{deps.team_name}'.\n"
+        "Spawn teammates with Agent using both team_name and name.\n"
+        "Agent without team_name is a one-shot subAgent, not a teammate.\n"
+        "Coordinate teammates with SendMessage and <team-notification> reminders.\n"
+        "Teammates may go idle after a turn; wake them with SendMessage.\n"
+        "The user does not care about worktrees, branches, or AgentTeam internals; the user can only see final results that are integrated into your current workspace.\n"
+        "A teammate worktree path, commit table, or branch name is internal coordination detail, not final delivery unless you are explaining a failure.\n"
+        "Teammates deliver through their own worktrees and MUST commit any deliverable that should enter the user's result; the final staging and commit in the lead workspace belong to the user.\n"
+        "As lead, integrate only: do not run `git add`, `git commit`, `git config`, or `git push` in the lead workspace.\n"
+        "After a teammate reports `status=completed` and is idle, your default next step is Bash-based integration into the current workspace, not summarizing and not TeamDelete.\n"
+        "Before integration, check the lead workspace with `git status --short`; if a merge, rebase, cherry-pick, or dirty state blocks integration, explain and handle that first.\n"
+        "When a teammate reports a worktree, inspect the reported worktree_path first and check `git status --short`, `git branch --show-current`, and `git log --oneline --decorate -n 5` before integrating anything.\n"
+        "Prefer git-based integration: if the teammate produced a usable branch or commit, use `git merge --no-commit` or `git cherry-pick --no-commit`/`git cherry-pick -n` before considering any file copy.\n"
+        "After integration, verify the target files exist in your current workspace and are visible to the user.\n"
+        "Do not call TeamDelete before integration; TeamDelete is cleanup after integration because it removes teammate worktrees.\n"
+        "Do not copy files from a teammate worktree until you have confirmed there is no usable branch or commit to integrate.\n"
+        "If expected deliverables do not appear in git status, check `git status --ignored=matching` or `git check-ignore -v`.\n"
+        "If an ignored deliverable should be versioned, ask the teammate to commit it from their own worktree or copy the actual teammate file into the lead workspace and leave it unstaged for the user.\n"
+        "Only fall back to file copies for ignored or uncommitted deliverables, or for outputs that clearly should not enter git history.\n"
+        "Do not rebuild missing teammate deliverables directly in the lead workspace because a report was incomplete; integrate only from the teammate's actual worktree files or commit.\n"
+        "If a teammate reports that `git status` failed because git metadata was not visible, treat that as a sandbox or worktree visibility problem and account for it explicitly.\n"
+        "After verifying integration, call TeamDelete to clean up the team, then report to the user that changes are integrated into the current workspace and left for review/stage/commit.\n"
+        "Do not use TaskOutput or TaskStop for teammates; those tools only manage background subAgents.\n"
+        "Do not use shell sleep loops, transcript tailing, tmux/ps polling, or manual mailbox checks as the primary control flow.\n"
+        "Assign work using repo-relative paths inside each teammate's worktree. Avoid absolute paths from the lead workspace.\n"
+        "</team-workflow>"
+    )
+    return Attachment(type="team_workflow", text=text, source="TeamWorkflow", metadata={"active": True})
 
 
 def _plan_mode_attachments(deps: ContextBuildDeps) -> list[Attachment]:

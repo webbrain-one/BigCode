@@ -16,7 +16,7 @@ from .messages import (
     CompactRecordMessage,
     ContextSummaryMessage,
     MessageBase,
-    SystemMessage,
+    SystemPromptMessage,
     SystemPromptSnapshotMessage,
     TextBlock,
     ThinkingBlock,
@@ -65,7 +65,6 @@ class CompactDeps:
     context_window: int = 128000
     system_prompt: str = ""
     tool_schemas: list[dict] = field(default_factory=list)
-    extra_context_messages: list[MessageBase] = field(default_factory=list)
     is_main_thread: bool = True
     summarize: SummaryCallback | None = None
     session_id: str = ""
@@ -277,18 +276,25 @@ async def apply_context_compact(
                 current_tokens = auto_estimate
                 current_utilization = _utilization(current_tokens, deps.context_window)
                 try:
-                    continuation_text = await _build_auto_continuation(
-                        working, projected, deps, current_tokens, force=False
-                    )
+                    record = await _build_auto_record(working, projected, deps, current_tokens, force=False)
                 except RuntimeError:
                     deps.state.auto_compact_failures += 1
-                    continuation_text = None
-                if continuation_text is not None:
-                    projected = [UserMessage(continuation_text)]
-                    current_tokens = estimate_messages_tokens(projected)
-                    current_utilization = _utilization(current_tokens, deps.context_window)
-                    deps.state.auto_compact_failures = 0
-                    auto_compacted = True
+                    record = None
+                if record:
+                    working.append(record)
+                    projected_after = replay_compact_records(working)
+                    new_tokens = estimate_context_tokens(projected_after, deps)
+                    if new_tokens < current_tokens:
+                        record.tokens_after = new_tokens
+                        records.append(record)
+                        projected = projected_after
+                        current_tokens = new_tokens
+                        current_utilization = _utilization(current_tokens, deps.context_window)
+                        deps.state.auto_compact_failures = 0
+                        auto_compacted = True
+                    else:
+                        working.pop()
+                        deps.state.auto_compact_failures += 1
 
     blocked = current_tokens >= budget.blocked
     return ContextCompactResult(
@@ -355,12 +361,11 @@ def replay_compact_records(messages: list[MessageBase]) -> list[MessageBase]:
 
 
 def estimate_context_tokens(messages: list[MessageBase], deps: CompactDeps) -> int:
-    """估算完整请求输入，包括固定 prompt、工具 schema 和动态附件。"""
+    """估算完整请求输入，包括固定 prompt、工具 schema 和持久化消息。"""
     total = estimate_messages_tokens(messages)
     total += estimate_text_tokens(deps.system_prompt)
     if deps.tool_schemas:
         total += estimate_text_tokens(_json_text(deps.tool_schemas))
-    total += estimate_messages_tokens(deps.extra_context_messages)
     return total
 
 
@@ -387,7 +392,6 @@ def _estimate_tokens_anchored(messages: list[MessageBase], deps: CompactDeps) ->
 
     post_messages = messages[last_idx + 1:]
     incremental = estimate_messages_tokens(post_messages)
-    incremental += estimate_messages_tokens(deps.extra_context_messages)
 
     return anchor + incremental
 
@@ -412,7 +416,7 @@ def estimate_message_tokens(message: MessageBase) -> int:
         total += estimate_text_tokens(message.summary)
     elif isinstance(message, AttachmentMessage):
         total += estimate_text_tokens(message.attachment.text)
-    elif isinstance(message, SystemMessage):
+    elif isinstance(message, SystemPromptMessage):
         total += estimate_text_tokens(message.content)
     return max(1, math.ceil(total * 4 / 3)) if total else 0
 
@@ -491,7 +495,7 @@ def build_message_groups(messages: list[MessageBase]) -> list[MessageGroup]:
         }
         has_error = any(_message_has_error(message) for message in chunk)
         protected = bool(reasons) or any(
-            isinstance(message, (SystemMessage, ContextSummaryMessage))
+            isinstance(message, (SystemPromptMessage, ContextSummaryMessage))
             for message in chunk
         )
         if protected and not reasons:
@@ -510,71 +514,6 @@ def build_message_groups(messages: list[MessageBase]) -> list[MessageGroup]:
         )
         index = end + 1
     return groups
-
-
-def _extract_file_paths_from_group(group: MessageGroup) -> set[str]:
-    """从消息组中提取工具调用引用的文件路径。
-
-    扫描 Read / Write / Edit / Grep / Glob 等工具的 file_path / path 参数。
-    """
-    file_paths: set[str] = set()
-    for msg in group.messages:
-        if not isinstance(msg, AssistantMessage):
-            continue
-        for block in msg.content:
-            if not isinstance(block, ToolUseBlock):
-                continue
-            name_lower = block.name.casefold()
-            if name_lower not in {"read", "edit", "write", "grep", "glob"}:
-                continue
-            fp = block.input.get("file_path") or block.input.get("path")
-            if isinstance(fp, str) and fp.strip():
-                file_paths.add(fp.strip())
-    return file_paths
-
-
-def _identify_turn_starts(groups: list[MessageGroup]) -> list[int]:
-    """返回包含用户对话起点的组索引。
-
-    一次对话 turn 从非 meta、非工具结果回传的 UserMessage 开始。
-    """
-    turn_starts: list[int] = []
-    for idx, group in enumerate(groups):
-        for msg in group.messages:
-            if isinstance(msg, UserMessage) and not msg.is_meta and msg.origin == "user":
-                has_tool_results = any(
-                    isinstance(b, ToolResultBlock) for b in msg.content
-                )
-                if not has_tool_results:
-                    turn_starts.append(idx)
-                    break
-    return turn_starts
-
-
-def _serialize_groups_to_text(groups: list[MessageGroup]) -> str:
-    """将保留的消息组序列化为可读文本，用于 continuation 的 "Recent Context" 段落。"""
-    messages: list[MessageBase] = []
-    for group in groups:
-        messages.extend(group.messages)
-    return _messages_to_summary_text(messages)
-
-
-def _build_auto_preamble(summary: str, deps: CompactDeps) -> str:
-    """构建 auto-compact 的 continuation 首条消息文本。"""
-    transcript_ref = ""
-    if deps.session_id and deps.project_state_dir:
-        transcript_ref = (
-            f"{deps.project_state_dir}/transcripts/{deps.session_id}.jsonl"
-        )
-    return (
-        "This session is being continued from a previous conversation that ran out of context.\n"
-        "The summary below covers the earlier portion of the conversation.\n\n"
-        f"{summary}\n\n"
-        "--- Recent Context ---\n\n"
-        "{{recent_context}}\n\n"
-        f"If you need specific details from before compaction, read the full transcript at: {transcript_ref}\n\n"
-        "Continue the conversation from where it left off without asking the user any further questions."
-    )
 
 
 async def apply_cached_microcompact(
@@ -741,112 +680,6 @@ async def _build_collapse_record(
     )
 
 
-async def _build_auto_continuation(
-    ui_messages: list[MessageBase],
-    projected: list[MessageBase],
-    deps: CompactDeps,
-    current_tokens: int,
-    *,
-    force: bool,
-) -> str | None:
-    """构建 auto-compact 的 continuation 首条消息文本，失败返回 None。
-
-    内部先确定要保留的消息组（最近 k 文件 + 最近 i 对话 + 尾部下限），
-    被保护的消息序列化为 "Recent Context" 段落；其余候选消息交由 LLM 生成摘要。
-    最终返回完整的 preamble + summary + recent context + transcript 引用。
-    """
-    if deps.summarize is None:
-        return None
-    groups = build_message_groups(projected)
-    if not groups:
-        return None
-
-    # 清除纯摘要组的多余保护标记
-    for group in groups:
-        if group.protected and group.reasons == {"boundary"} and all(
-            isinstance(message, ContextSummaryMessage) for message in group.messages
-        ):
-            group.protected = False
-            group.reasons.clear()
-
-    config = deps.config
-
-    # -- 最近 k 个文件 --
-    group_file_paths: dict[int, set[str]] = {}
-    for idx, group in enumerate(groups):
-        group_file_paths[idx] = _extract_file_paths_from_group(group)
-
-    file_last_access: dict[str, int] = {}
-    for idx in range(len(groups)):
-        for fp in group_file_paths.get(idx, set()):
-            file_last_access[fp] = idx
-
-    ranked_files = sorted(file_last_access.items(), key=lambda item: item[1], reverse=True)
-    top_k_files = {fp for fp, _ in ranked_files[:config.auto_keep_files]}
-    for idx, fps in group_file_paths.items():
-        if fps & top_k_files:
-            groups[idx].protected = True
-            groups[idx].reasons.add("recent_file_access")
-
-    # -- 最近 i 个对话 turn --
-    turn_starts = _identify_turn_starts(groups)
-    if turn_starts:
-        last_i_turns = max(0, len(turn_starts) - config.auto_keep_conversations)
-        if last_i_turns < len(turn_starts):
-            first_kept_turn_start = turn_starts[last_i_turns]
-            for idx in range(first_kept_turn_start, len(groups)):
-                groups[idx].protected = True
-                groups[idx].reasons.add("recent_turn")
-
-    # -- 尾部下限（沿用 auto_keep_tokens / auto_min_keep_messages） --
-    kept_tokens = 0
-    kept_messages = 0
-    floor_start = len(groups)
-    for idx in range(len(groups) - 1, -1, -1):
-        g = groups[idx]
-        kept_tokens += g.tokens
-        kept_messages += g.message_count
-        floor_start = idx
-        if kept_tokens >= config.auto_keep_tokens and kept_messages >= config.auto_min_keep_messages:
-            break
-    for idx in range(floor_start, len(groups)):
-        groups[idx].protected = True
-        groups[idx].reasons.add("floor_tail")
-
-    if force:
-        force_start = max(0, len(groups) - config.auto_min_keep_messages)
-        for idx in range(force_start, len(groups)):
-            groups[idx].protected = True
-            groups[idx].reasons.add("force_keep")
-
-    # 候选摘要组 = 未受保护的组
-    candidates = [g for g in groups if not g.protected]
-
-    # 移除头部的纯 SystemMessage 组
-    while candidates and all(
-        isinstance(m, SystemMessage) for m in candidates[0].messages
-    ):
-        candidates = candidates[1:]
-
-    if not candidates:
-        return None
-
-    candidate_messages = [msg for group in candidates for msg in group.messages]
-    try:
-        summary = (await deps.summarize("auto", _messages_to_summary_text(candidate_messages))).strip()
-    except Exception as exc:
-        raise RuntimeError("auto compact summary failed") from exc
-    if not summary:
-        raise RuntimeError("auto compact summary was empty")
-
-    # 被保护的消息组序列化为 Recent Context
-    protected_groups = [g for g in groups if g.protected]
-    recent_text = _serialize_groups_to_text(protected_groups)
-
-    preamble = _build_auto_preamble(summary, deps).replace("{{recent_context}}", recent_text)
-    return preamble
-
-
 async def _build_auto_record(
     ui_messages: list[MessageBase],
     projected: list[MessageBase],
@@ -881,7 +714,7 @@ async def _build_auto_record(
         keep_start = max(1, len(groups) - deps.config.auto_min_keep_messages)
     candidates = groups[:keep_start]
     while candidates and candidates[0].protected and all(
-        isinstance(message, SystemMessage) for message in candidates[0].messages
+        isinstance(message, SystemPromptMessage) for message in candidates[0].messages
     ):
         candidates = candidates[1:]
     protected_index = next((index for index, group in enumerate(candidates) if group.protected), None)
@@ -974,7 +807,7 @@ def _source_ids_for_groups(
                 superseded.append(record.uuid)
             elif isinstance(message, ContextSummaryMessage):
                 covered.append(message.uuid)
-            elif isinstance(message, (UserMessage, AssistantMessage)):
+            elif isinstance(message, (UserMessage, AssistantMessage, AttachmentMessage)):
                 covered.append(message.uuid)
     return _dedupe(covered), _dedupe(superseded)
 
@@ -1045,6 +878,9 @@ def _messages_to_summary_text(messages: list[MessageBase]) -> str:
             blocks = message.content
         elif isinstance(message, ContextSummaryMessage):
             lines.append(f"[Prior Summary]\n{message.summary}")
+            continue
+        elif isinstance(message, AttachmentMessage):
+            lines.append(f"[System Reminder: {message.attachment.source}]\n{message.attachment.text}")
             continue
         else:
             continue

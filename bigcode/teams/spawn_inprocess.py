@@ -87,8 +87,11 @@ def spawn_inprocess_teammate(
                 pending = mailbox.consume(agent_id)
                 if pending:
                     reminder = UserMessage(_message_reminder(pending), is_meta=True, origin="team-mailbox")
-                    agent.messages.append(reminder)
-                    agent.transcript.append(reminder)
+                    if hasattr(agent, "append_message"):
+                        agent.append_message(reminder)
+                    else:
+                        agent.messages.append(reminder)
+                        agent.transcript.append(reminder)
                     if next_prompt.strip():
                         next_prompt = f"{next_prompt}\n\n{pending[-1].content}"
                     else:
@@ -108,8 +111,11 @@ def spawn_inprocess_teammate(
                         progress.status = "completed"
                         return assistant_text
                     reminder = UserMessage(_message_reminder(queued), is_meta=True, origin="team-mailbox")
-                    agent.messages.append(reminder)
-                    agent.transcript.append(reminder)
+                    if hasattr(agent, "append_message"):
+                        agent.append_message(reminder)
+                    else:
+                        agent.messages.append(reminder)
+                        agent.transcript.append(reminder)
                     next_prompt = queued[-1].content
                     break
         except asyncio.CancelledError:
