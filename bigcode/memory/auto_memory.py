@@ -21,27 +21,48 @@ MAX_INDEX_LINES = 200
 MAX_INDEX_CHARS = 25_000
 
 
-MEMORY_EXTRACTION_SYSTEM = "You are a BigCode memory extraction helper. Output only JSON. Do not call tools."
+MEMORY_EXTRACTION_SYSTEM = (
+    "You are a conservative BigCode long-term memory extraction helper. "
+    "Output strict JSON only. Do not call tools."
+)
 
 MEMORY_EXTRACTION_PROMPT = """\
-Analyze the current long-term memories and the recent conversation.
+你是 BigCode 的长期记忆提取助手。请分析“已有记忆清单”和“最近对话”，只提取未来会话仍然有用、稳定、明确的信息。
 
-Decide whether to create, update, or delete memory files.
+你的任务是决定是否 create / update / delete 记忆文件。请非常保守：不确定就不要记。
 
-Memory types:
-- user: user's personal coding style and durable preferences
-- feedback: user's corrections and preferred fixes
-- project: facts about this repository
-- reference: external links and reference material
+记忆类型：
+- user: 用户长期个人偏好、编码风格、沟通方式、语言偏好、工作流偏好。
+- feedback: 用户明确纠正过的错误，以及以后应采用的正确做法。
+- project: 当前仓库的稳定项目事实，例如技术栈、目录职责、测试命令、部署方式、架构约定。
+- reference: 用户提供或明确确认以后有用的外部链接、文档、资料来源。
 
-Rules:
-- Do not create duplicates with the same meaning.
-- Prefer updates over creating near-duplicates.
-- Only store durable information likely to matter in future sessions.
-- Use user/feedback for user-level memories and project/reference for project-level memories.
-- If nothing is worth remembering, return {"actions":[]}.
+应该记录：
+- 用户明确表达的长期偏好，例如“以后都用中文回答”“测试优先跑 pytest”。
+- 用户纠正助手的做法，例如“不要直接重写这个文件，应该走 transcript replay”。
+- 已验证或用户明确说明的项目事实，例如“项目使用 JSONL transcript 作为事实源”。
+- 以后可复用的外部资料链接或规范。
 
-Return strict JSON:
+不要记录：
+- 一次性的当前任务、临时计划、当前进度、待办、命令输出、工具调用过程。
+- 助手自己的猜测、未验证推断、临时错误、失败重试过程。
+- 只对当前会话有用的信息，例如“刚才运行了某个测试”“某个临时文件路径”。
+- 已有记忆中相同或近似含义的信息。
+- 空泛内容、占位符、模板化描述、没有具体事实的条目。
+
+去重和更新规则：
+- 如果已有记忆清单中存在相同含义或同一主题的记忆，优先 update，并复用已有的 name。
+- 只有全新且长期有用的信息才 create。
+- 只有用户明确说明旧记忆错误、过期、废弃或不要再使用时，才 delete。
+- delete 时 body 可以为空字符串。
+- name 必须是稳定英文 slug，简短、可复用，例如 "prefer-chinese-replies"。
+- title 要短；description 用一句话说明索引用途。
+- body 写 Markdown，内容必须具体、可执行；必要时说明适用范围和依据。
+
+如果没有值得长期记忆的内容，返回：
+{"actions":[]}
+
+严格只返回 JSON，不要输出 Markdown、解释或额外文字：
 {
   "actions": [
     {
@@ -50,7 +71,7 @@ Return strict JSON:
       "name": "stable-slug",
       "title": "short index title",
       "description": "one sentence",
-      "body": "Markdown body for create/update, including Why/How when useful"
+      "body": "Markdown body for create/update; empty string is allowed for delete"
     }
   ]
 }

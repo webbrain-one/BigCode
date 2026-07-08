@@ -1,4 +1,4 @@
-"""MCP overview tool and dynamic MCP tool wrappers."""
+"""Dynamic MCP tool wrappers for BigCode."""
 from __future__ import annotations
 
 import re
@@ -9,68 +9,6 @@ from pydantic import BaseModel, ConfigDict
 from bigcode.mcp.client import McpCapability
 from bigcode.tools.base import BaseTool, PermissionDecision, ToolExecutionContext, ToolResult, ValidationResult
 from bigcode.tools.registry import ToolRegistry, ToolRoute
-
-
-class McpToolInput(BaseModel):
-    """Input for the user-visible MCP overview tool."""
-
-    refresh: bool = False
-
-
-class McpTool(BaseTool[McpToolInput, dict]):
-    """List configured MCP servers without exposing or invoking server tools."""
-
-    name = "McpTool"
-    description = (
-        "List configured MCP servers and what each server is generally for. This tool is only an overview. "
-        "To call a concrete MCP server tool, first use Tool_Search to discover and load that tool."
-    )
-    input_model = McpToolInput
-    permission_category = "read"
-    state_effect = "none"
-
-    def is_enabled(self, ctx: ToolExecutionContext) -> bool:
-        return ctx.mcp_manager is not None
-
-    def is_concurrency_safe(self, input: McpToolInput, ctx: ToolExecutionContext) -> bool:
-        return True
-
-    def is_read_only(self, input: McpToolInput, ctx: ToolExecutionContext) -> bool:
-        return True
-
-    async def validate_input(self, input: McpToolInput, ctx: ToolExecutionContext) -> ValidationResult:
-        if ctx.mcp_manager is None:
-            return ValidationResult(False, "MCP manager is not configured.")
-        return ValidationResult(True)
-
-    async def check_permissions(self, input: McpToolInput, ctx: ToolExecutionContext) -> PermissionDecision:
-        return PermissionDecision("passthrough", updated_input=input)
-
-    async def call(self, input: McpToolInput, ctx: ToolExecutionContext, on_progress=None) -> ToolResult[dict]:
-        if ctx.mcp_manager is None:
-            raise RuntimeError("MCP manager is not configured.")
-        manager = ctx.mcp_manager
-        summaries = dict(manager.server_summaries())
-        servers = []
-        for name, server in sorted(manager.servers.items()):
-            description = server.description or summaries.get(name) or "No description configured."
-            servers.append(
-                {
-                    "name": name,
-                    "enabled": server.enabled,
-                    "description": description,
-                    "transport": server.config.get("transport") or "unknown",
-                    "connected": name in getattr(manager, "_clients", {}),
-                }
-            )
-        return ToolResult(
-            {
-                "enabled": manager.enabled,
-                "fastmcp_available": manager.fastmcp_available,
-                "servers": servers,
-                "note": "Use Tool_Search to discover and load concrete MCP server tools before calling them.",
-            }
-        )
 
 
 class DynamicMcpToolInput(BaseModel):

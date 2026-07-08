@@ -54,8 +54,6 @@ class ToolSearchTool(BaseTool[ToolSearchInput, dict]):
         return True
 
     async def validate_input(self, input: ToolSearchInput, ctx: ToolExecutionContext) -> ValidationResult:
-        if not input.query.strip():
-            return ValidationResult(False, "query must not be empty.")
         return ValidationResult(True)
 
     async def check_permissions(self, input: ToolSearchInput, ctx: ToolExecutionContext) -> PermissionDecision:
@@ -73,6 +71,10 @@ class ToolSearchTool(BaseTool[ToolSearchInput, dict]):
             tools = registry.find_deferred_by_names(names)
             missing = [name for name in names if registry.get(name) is None]
             mode = "select"
+        elif not query:
+            tools = registry.deferred_tools()[:input.max_results]
+            missing = []
+            mode = "list"
         else:
             matches = registry.search_deferred(query, max_results=input.max_results)
             tools = [match.tool for match in matches]
@@ -88,15 +90,18 @@ class ToolSearchTool(BaseTool[ToolSearchInput, dict]):
             }
             for tool in tools
         ]
-        return ToolResult(
-            {
-                "query": query,
-                "mode": mode,
-                "matches": [tool.name for tool in tools],
-                "schemas": schemas,
-                "discovered": discovered,
-                "missing": missing,
-                "total_deferred_tools": total_deferred,
-                "all_discovered": sorted(registry.discovered_tool_names()),
-            }
-        )
+        result: dict = {
+            "query": query,
+            "mode": mode,
+            "matches": [tool.name for tool in tools],
+            "schemas": schemas,
+            "discovered": discovered,
+            "missing": missing,
+            "total_deferred_tools": total_deferred,
+            "all_discovered": sorted(registry.discovered_tool_names()),
+        }
+        if ctx.mcp_manager is not None:
+            summaries = ctx.mcp_manager.server_summaries()
+            if summaries:
+                result["mcp_servers"] = [{"name": name, "description": desc} for name, desc in summaries]
+        return ToolResult(result)

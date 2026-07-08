@@ -776,8 +776,6 @@ def _git_bash_action(parts: list[str], segment: str) -> str:
 
 def _external_permission_summary(tool_name: str, data: dict[str, Any]) -> str:
     """把 MCP 工具调用压缩成一句话。"""
-    if tool_name == "McpTool":
-        return "需要查看 MCP 服务概览"
     return f"需要使用 {tool_name}"
 
 

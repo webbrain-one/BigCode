@@ -19,8 +19,8 @@ from .messages import (
     CompactRecordMessage,
     ContextSummaryMessage,
     MessageBase,
+    SystemMessage,
     SystemPromptMessage,
-    SystemPromptSnapshotMessage,
     TextBlock,
     ThinkingBlock,
     ToolResultBlock,
@@ -169,11 +169,16 @@ def deserialize_message(row: dict[str, Any]) -> Any | None:
             usage=row.get("usage") or {},
             **identity,
         )
-    if cls in {"SystemPromptMessage", "SystemMessage"}:
-        return SystemPromptMessage(
+    if cls == "SystemMessage":
+        return SystemMessage(
             str(row.get("content") or ""),
             subtype=str(row.get("subtype") or "info"),
             level=str(row.get("level") or "info"),
+            **identity,
+        )
+    if cls == "SystemPromptMessage":
+        return SystemPromptMessage(
+            str(row.get("prompt") or ""),
             **identity,
         )
     if cls == "AttachmentMessage":
@@ -183,8 +188,6 @@ def deserialize_message(row: dict[str, Any]) -> Any | None:
         return AttachmentMessage(attachment, **identity)
     if cls == "ContextSummaryMessage":
         return ContextSummaryMessage(str(row.get("summary") or ""), **identity)
-    if cls == "SystemPromptSnapshotMessage":
-        return SystemPromptSnapshotMessage(str(row.get("prompt") or ""), **identity)
     if cls == "CompactRecordMessage":
         compact_type = row.get("compact_type")
         if compact_type not in {"snip", "time_micro", "collapse", "auto"}:

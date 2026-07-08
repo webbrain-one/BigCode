@@ -209,52 +209,24 @@ def build_environment_context(
     model_ref: str | None = None,
     capabilities: list[str] | None = None,
 ) -> str:
-    """构建首条模型可见环境消息，包含完整运行上下文。"""
-    capabilities = capabilities or []
-    visible_tools = _visible_tool_summaries(registry)
-    deferred_tools = _deferred_tool_summaries(registry)
-    sections = [
-        "# Environment Context",
-        "This context describes the current BigCode runtime. Use it when relevant; do not repeat it back to the user.",
-        "",
-        "## Basic Environment",
-        f"- Working directory: {getattr(config, 'cwd', '(unknown)')}",
-        f"- Repository root: {config.repo_root}",
-        f"- Platform: {platform.system()} {platform.release()}",
-        f"- Current time: {dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
-        f"- Permission mode: {config.permission_context.mode}",
-        f"- Model: {model_ref or config.default_model_ref or '(not configured)'}",
-        "",
-        "## BigCode Directories",
-        f"- BigCode home: {config.bigcode_home}",
-        f"- Project state dir: {config.project_state_dir}",
-        _format_paths("Workspace roots", config.workspace_roots),
-        _format_paths("Config roots", config.config_roots),
-        _format_paths("Instruction files", config.instruction_paths),
-        _format_paths("Agent directories", config.agent_roots),
-        _format_paths("Skill directories", config.skill_roots),
-        "",
-        "## Runtime Features",
-        f"- MCP enabled: {config.mcp_enabled}",
-        f"- MCP servers: {_format_mcp_servers(config.mcp_servers)}",
-        f"- Default task list id: {config.task_default_list_id or '(session id)'}",
-        f"- Plan default dir: {config.plan_default_dir}",
-        f"- Capabilities: {', '.join(capabilities) if capabilities else '(none advertised yet)'}",
-        "",
-        "## Available Tools",
-        *visible_tools,
-    ]
-    if deferred_tools:
-        sections.extend(
-            [
-                "",
-                "## Deferred Tools",
-                f"{len(deferred_tools)} deferred tool(s) not loaded. Use Tool_Search to discover and load their schemas.",
-            ]
-        )
-    if config.config_errors:
-        sections.extend(["", "## Configuration Warnings", *[f"- {error}" for error in config.config_errors]])
-    return "\n".join(sections)
+    """构建首条模型可见环境消息，只包含启动时必要的运行事实。"""
+    _ = registry, capabilities
+    repo_root = getattr(config, "repo_root", None)
+    is_git_repo = bool(repo_root and (Path(repo_root) / ".git").exists())
+    return "\n".join(
+        [
+            "# Environment Context",
+            "This context describes the current BigCode runtime. Use it when relevant; do not repeat it back to the user.",
+            "",
+            f"- Working directory: {getattr(config, 'cwd', '(unknown)')}",
+            f"- Repository root: {repo_root}",
+            f"- Is git repository: {str(is_git_repo).lower()}",
+            f"- Platform: {platform.system()} {platform.release()}",
+            f"- Current time: {dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+            f"- Permission mode: {config.permission_context.mode}",
+            f"- Model: {model_ref or config.default_model_ref or '(not configured)'}",
+        ]
+    )
 
 
 def _read_instructions(paths: list[Path], max_chars: int = 40000) -> str:

@@ -16,8 +16,8 @@ from .messages import (
     CompactRecordMessage,
     ContextSummaryMessage,
     MessageBase,
+    SystemMessage,
     SystemPromptMessage,
-    SystemPromptSnapshotMessage,
     TextBlock,
     ThinkingBlock,
     ToolResultBlock,
@@ -336,7 +336,7 @@ def replay_compact_records(messages: list[MessageBase]) -> list[MessageBase]:
     originals = [
         message
         for message in messages
-        if not isinstance(message, (CompactRecordMessage, SystemPromptSnapshotMessage))
+        if not isinstance(message, (CompactRecordMessage, SystemPromptMessage))
     ]
     positions = {message.uuid: index for index, message in enumerate(originals)}
     insertions: dict[int, list[CompactRecordMessage]] = {}
@@ -416,7 +416,7 @@ def estimate_message_tokens(message: MessageBase) -> int:
         total += estimate_text_tokens(message.summary)
     elif isinstance(message, AttachmentMessage):
         total += estimate_text_tokens(message.attachment.text)
-    elif isinstance(message, SystemPromptMessage):
+    elif isinstance(message, SystemMessage):
         total += estimate_text_tokens(message.content)
     return max(1, math.ceil(total * 4 / 3)) if total else 0
 
@@ -495,7 +495,7 @@ def build_message_groups(messages: list[MessageBase]) -> list[MessageGroup]:
         }
         has_error = any(_message_has_error(message) for message in chunk)
         protected = bool(reasons) or any(
-            isinstance(message, (SystemPromptMessage, ContextSummaryMessage))
+            isinstance(message, (SystemMessage, ContextSummaryMessage))
             for message in chunk
         )
         if protected and not reasons:
@@ -714,7 +714,7 @@ async def _build_auto_record(
         keep_start = max(1, len(groups) - deps.config.auto_min_keep_messages)
     candidates = groups[:keep_start]
     while candidates and candidates[0].protected and all(
-        isinstance(message, SystemPromptMessage) for message in candidates[0].messages
+        isinstance(message, SystemMessage) for message in candidates[0].messages
     ):
         candidates = candidates[1:]
     protected_index = next((index for index, group in enumerate(candidates) if group.protected), None)

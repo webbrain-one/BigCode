@@ -184,7 +184,6 @@ def build_default_registry() -> ToolRegistry:
     from .edit.Edit import EditTool
     from .glob.Glob import GlobTool
     from .grep.Grep import GrepTool
-    from .mcp.McpTool import McpTool
     from .plan.AskUserQuestion import AskUserQuestionTool
     from .plan.EnterPlanMode import EnterPlanModeTool
     from .plan.ExitPlanMode import ExitPlanModeTool
@@ -227,7 +226,6 @@ def build_default_registry() -> ToolRegistry:
         AskUserQuestionTool(),
         SkillLoadTool(),
         SkillResourceReadTool(),
-        McpTool(),
     ]:
         registry.register(tool)
     return registry

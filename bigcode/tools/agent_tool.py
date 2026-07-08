@@ -355,7 +355,7 @@ class AgentTool(BaseTool[AgentToolInput, dict]):
 
         from bigcode.agent.session import AgentSession
         from bigcode.context.system_prompt import build_environment_context, build_system_prompt
-        from bigcode.context.messages import SystemPromptSnapshotMessage, UserMessage
+        from bigcode.context.messages import SystemPromptMessage, UserMessage
         import threading
 
         mailbox = team_manager.get_mailbox(input.team_name)
@@ -378,7 +378,7 @@ class AgentTool(BaseTool[AgentToolInput, dict]):
 
         worktree_notice = build_worktree_notice(str(session.effective_cwd), wt.path)
         child_initial_messages = [
-            SystemPromptSnapshotMessage(child_system_prompt),
+            SystemPromptMessage(child_system_prompt),
             UserMessage(
                 build_environment_context(
                     config=child_config,

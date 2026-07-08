@@ -135,8 +135,8 @@ class AssistantMessage(MessageBase):
 
 
 @dataclass
-class SystemPromptMessage(MessageBase):
-    """内部系统提示消息。
+class SystemMessage(MessageBase):
+    """内部系统消息。
 
     当前 transcript 主要恢复用户和助手消息，系统消息用于未来扩展或本地状态表达。
     """
@@ -153,7 +153,7 @@ class SystemPromptMessage(MessageBase):
         uuid: str | None = None,
         timestamp: float | None = None,
     ) -> None:
-        """创建系统提示消息，用 subtype/level 描述消息用途和严重程度。"""
+        """创建系统消息，用 subtype/level 描述消息用途和严重程度。"""
         super().__init__(
             type="system",
             uuid=uuid or new_id("msg"),
@@ -163,9 +163,6 @@ class SystemPromptMessage(MessageBase):
         self.content = content
         self.subtype = subtype
         self.level = level
-
-
-SystemMessage = SystemPromptMessage
 
 
 @dataclass
@@ -268,7 +265,7 @@ class CompactRecordMessage(MessageBase):
 
 
 @dataclass
-class SystemPromptSnapshotMessage(MessageBase):
+class SystemPromptMessage(MessageBase):
     """保存会话创建时冻结的 system prompt。"""
 
     prompt: str = ""
@@ -281,7 +278,7 @@ class SystemPromptSnapshotMessage(MessageBase):
         timestamp: float | None = None,
     ) -> None:
         super().__init__(
-            type="system_prompt_snapshot",
+            type="system_prompt",
             uuid=uuid or new_id("system_prompt"),
             timestamp=time.time() if timestamp is None else timestamp,
             is_meta=True,

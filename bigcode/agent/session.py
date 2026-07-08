@@ -25,7 +25,7 @@ from bigcode.context.messages import (
     AttachmentMessage,
     CompactRecordMessage,
     MessageBase,
-    SystemPromptSnapshotMessage,
+    SystemPromptMessage,
     TextBlock,
     ThinkingBlock,
     ToolUseBlock,
@@ -239,17 +239,17 @@ class AgentSession:
             ).render()
             self.append_messages(initial_messages, save_snapshot=False)
         else:
-            prompt_snapshot = next(
-                (message for message in self.messages if isinstance(message, SystemPromptSnapshotMessage)),
+            system_prompt_message = next(
+                (message for message in self.messages if isinstance(message, SystemPromptMessage)),
                 None,
             )
-            if prompt_snapshot:
-                self.system_prompt = prompt_snapshot.prompt
-                self._inject_runtime_environment_update_if_needed(prompt_snapshot)
+            if system_prompt_message:
+                self.system_prompt = system_prompt_message.prompt
+                self._inject_runtime_environment_update_if_needed(system_prompt_message)
             elif snapshot and snapshot.system_prompt:
                 self.system_prompt = snapshot.system_prompt
-                prompt_snapshot = SystemPromptSnapshotMessage(self.system_prompt)
-                self.append_message(prompt_snapshot, save_snapshot=False)
+                system_prompt_message = SystemPromptMessage(self.system_prompt)
+                self.append_message(system_prompt_message, save_snapshot=False)
             else:
                 self.system_prompt = build_system_prompt(
                     cwd=self.runtime_config.cwd,
@@ -262,8 +262,8 @@ class AgentSession:
                 ).render()
                 if self.coordinator_mode:
                     pass
-                prompt_snapshot = SystemPromptSnapshotMessage(self.system_prompt)
-                self.append_message(prompt_snapshot, save_snapshot=False)
+                system_prompt_message = SystemPromptMessage(self.system_prompt)
+                self.append_message(system_prompt_message, save_snapshot=False)
                 environment = UserMessage(
                     build_environment_context(
                         config=self.runtime_config,
@@ -290,14 +290,14 @@ class AgentSession:
                     team.save()
         self._refresh_runtime_and_sandbox()
 
-    def _inject_runtime_environment_update_if_needed(self, prompt_snapshot: SystemPromptSnapshotMessage) -> None:
+    def _inject_runtime_environment_update_if_needed(self, system_prompt_message: SystemPromptMessage) -> None:
         """Append current runtime context when a loaded transcript has stale env data."""
 
         if self.team_role != "teammate":
             return
         expected_mode = f"Permission mode: {self.permission_context.mode}"
         expected_cwd = f"Working directory: {self.runtime_config.cwd}"
-        prompt = prompt_snapshot.prompt or ""
+        prompt = system_prompt_message.prompt or ""
         if expected_mode in prompt and expected_cwd in prompt:
             return
         for message in self.messages:
