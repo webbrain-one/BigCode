@@ -84,8 +84,19 @@ class ContextCompactResult:
     micro_compacted: bool = False
     snipped: bool = False
     collapsed_spans: int = 0
+    fast_attempted: bool = False
+    fast_effective: bool = False
     auto_compacted: bool = False
     blocked: bool = False
+
+
+@dataclass
+class FastCompactResult:
+    """快速压缩的结构化结果；当前版本保留为未启用扩展点。"""
+
+    messages: list[MessageBase]
+    attempted: bool = False
+    effective: bool = False
 
 
 @dataclass
@@ -178,7 +189,13 @@ async def apply_context_compact(
     *,
     force_auto: bool = False,
 ) -> ContextCompactResult:
-    """重放已有记录，再按 Snip/Micro/Collapse/Auto 顺序生成新记录。"""
+    """重放已有记录，再按轻量降载和一个主策略生成新记录。
+
+    自动路径中，snip/time_micro 是前置轻量降载；主策略当前只会在
+    context_collapse 和传统 auto compact 之间选择一个。fast compact
+    还没有真实实现，因此不会被自动调度。手动 /compact 通过
+    force_auto=True 固定使用传统 auto compact。
+    """
     deps = deps or CompactDeps()
     budget = compute_compact_budget(deps.context_window, None, deps.config)
     working = list(messages)
@@ -191,38 +208,62 @@ async def apply_context_compact(
     snipped = False
     micro_compacted = False
     collapsed_spans = 0
+    fast_attempted = False
+    fast_effective = False
     auto_compacted = False
 
-    if not force_auto and (
-        deps.config.snip_enabled
-        and deps.state.snip_applied_turn != deps.state.turn_index
-        and current_tokens >= budget.snip_trigger
-    ):
-        record = _build_snip_record(working, projected, deps, current_tokens, budget)
+    if not force_auto:
+        if (
+            deps.config.snip_enabled
+            and deps.state.snip_applied_turn != deps.state.turn_index
+            and current_tokens >= budget.snip_trigger
+        ):
+            record = _build_snip_record(working, projected, deps, current_tokens, budget)
+            if record:
+                working.append(record)
+                records.append(record)
+                deps.state.snip_applied_turn = deps.state.turn_index
+                projected = replay_compact_records(working)
+                current_tokens = estimate_context_tokens(projected, deps)
+                record.tokens_after = current_tokens
+                current_utilization = _utilization(current_tokens, deps.context_window)
+                snipped = True
+
+        if current_tokens >= budget.micro_trigger:
+            micro_record = _build_time_microcompact_record(working, projected, deps, current_tokens)
+            if micro_record:
+                working.append(micro_record)
+                records.append(micro_record)
+                projected = replay_compact_records(working)
+                current_tokens = estimate_context_tokens(projected, deps)
+                micro_record.tokens_after = current_tokens
+                current_utilization = _utilization(current_tokens, deps.context_window)
+                micro_compacted = True
+            else:
+                await apply_cached_microcompact(projected, deps)
+
+    if force_auto:
+        try:
+            record = await _build_auto_record(working, projected, deps, current_tokens, force=True)
+        except RuntimeError:
+            deps.state.auto_compact_failures += 1
+            record = None
         if record:
             working.append(record)
-            records.append(record)
-            deps.state.snip_applied_turn = deps.state.turn_index
-            projected = replay_compact_records(working)
-            current_tokens = estimate_context_tokens(projected, deps)
-            record.tokens_after = current_tokens
-            current_utilization = _utilization(current_tokens, deps.context_window)
-            snipped = True
-
-    if not force_auto and current_tokens >= budget.micro_trigger:
-        micro_record = _build_time_microcompact_record(working, projected, deps, current_tokens)
-        if micro_record:
-            working.append(micro_record)
-            records.append(micro_record)
-            projected = replay_compact_records(working)
-            current_tokens = estimate_context_tokens(projected, deps)
-            micro_record.tokens_after = current_tokens
-            current_utilization = _utilization(current_tokens, deps.context_window)
-            micro_compacted = True
-        else:
-            await apply_cached_microcompact(projected, deps)
-
-    if not force_auto and deps.config.context_collapse_enabled:
+            projected_after = replay_compact_records(working)
+            new_tokens = estimate_context_tokens(projected_after, deps)
+            if new_tokens < current_tokens:
+                record.tokens_after = new_tokens
+                records.append(record)
+                projected = projected_after
+                current_tokens = new_tokens
+                current_utilization = _utilization(current_tokens, deps.context_window)
+                deps.state.auto_compact_failures = 0
+                auto_compacted = True
+            else:
+                working.pop()
+                deps.state.auto_compact_failures += 1
+    elif deps.config.context_collapse_enabled:
         while (
             collapsed_spans < deps.config.collapse_max_spans_per_pass
             and current_tokens >= budget.collapse_trigger
@@ -243,14 +284,17 @@ async def apply_context_compact(
             current_tokens = new_tokens
             current_utilization = _utilization(current_tokens, deps.context_window)
             collapsed_spans += 1
-    elif force_auto or (
+    elif (
         deps.config.auto_compact_enabled
         and deps.state.turn_start
         and deps.state.auto_compact_failures < deps.config.auto_max_failures
     ):
-        if force_auto:
+        auto_estimate = _estimate_tokens_anchored(projected, deps)
+        if auto_estimate >= budget.full_trigger:
+            current_tokens = auto_estimate
+            current_utilization = _utilization(current_tokens, deps.context_window)
             try:
-                record = await _build_auto_record(working, projected, deps, current_tokens, force=True)
+                record = await _build_auto_record(working, projected, deps, current_tokens, force=False)
             except RuntimeError:
                 deps.state.auto_compact_failures += 1
                 record = None
@@ -269,32 +313,6 @@ async def apply_context_compact(
                 else:
                     working.pop()
                     deps.state.auto_compact_failures += 1
-        else:
-            auto_estimate = _estimate_tokens_anchored(projected, deps)
-            if auto_estimate >= budget.full_trigger:
-                await apply_fast_compact(projected, deps)
-                current_tokens = auto_estimate
-                current_utilization = _utilization(current_tokens, deps.context_window)
-                try:
-                    record = await _build_auto_record(working, projected, deps, current_tokens, force=False)
-                except RuntimeError:
-                    deps.state.auto_compact_failures += 1
-                    record = None
-                if record:
-                    working.append(record)
-                    projected_after = replay_compact_records(working)
-                    new_tokens = estimate_context_tokens(projected_after, deps)
-                    if new_tokens < current_tokens:
-                        record.tokens_after = new_tokens
-                        records.append(record)
-                        projected = projected_after
-                        current_tokens = new_tokens
-                        current_utilization = _utilization(current_tokens, deps.context_window)
-                        deps.state.auto_compact_failures = 0
-                        auto_compacted = True
-                    else:
-                        working.pop()
-                        deps.state.auto_compact_failures += 1
 
     blocked = current_tokens >= budget.blocked
     return ContextCompactResult(
@@ -307,6 +325,8 @@ async def apply_context_compact(
         micro_compacted=micro_compacted,
         snipped=snipped,
         collapsed_spans=collapsed_spans,
+        fast_attempted=fast_attempted,
+        fast_effective=fast_effective,
         auto_compacted=auto_compacted,
         blocked=blocked,
     )
@@ -528,10 +548,10 @@ async def apply_cached_microcompact(
 async def apply_fast_compact(
     messages: list[MessageBase],
     deps: CompactDeps,
-) -> list[MessageBase]:
-    """快速压缩本期不实现，也不读写 summary.md。"""
+) -> FastCompactResult:
+    """快速压缩当前未启用；保留 no-op 扩展点且不读写 summary.md。"""
     _ = deps
-    return messages
+    return FastCompactResult(messages=messages, attempted=False, effective=False)
 
 
 def _build_snip_record(

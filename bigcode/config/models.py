@@ -80,6 +80,7 @@ class CompactConfig:
     micro_trigger_ratio: float = 0.75
     collapse_trigger_ratio: float = 0.85
     collapse_target_ratio: float = 0.70
+    # Future reserve only; current automatic scheduling does not run fast compact.
     fast_trigger_ratio: float = 0.93
     # FULL = 1.0 × B，由传统大压缩使用
 
