@@ -1,7 +1,3 @@
-"""权限决策系统。
-
-公共 API 与旧版 flat permissions.py 保持向后兼容。
-"""
 from __future__ import annotations
 
 from .helpers import allow_with_mode_policy

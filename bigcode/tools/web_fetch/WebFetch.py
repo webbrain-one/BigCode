@@ -1,7 +1,3 @@
-"""安全的网页抓取工具。
-
-学习思路：抓取前和重定向后都会做 SSRF 检查，禁止访问 localhost、私网和云元数据地址。
-"""
 from __future__ import annotations
 
 from html.parser import HTMLParser
@@ -16,7 +12,7 @@ from bigcode.tools.permissions import build_permission_target, check_content_pol
 
 try:
     from markdownify import markdownify as _markdownify
-except ImportError:  # pragma: no cover - exercised only when optional dependency is absent.
+except ImportError:
     _markdownify = None
 
 
@@ -30,10 +26,6 @@ class WebFetchInput(BaseModel):
 
 
 class WebFetchTool(BaseTool[WebFetchInput, dict]):
-    """一个可被模型调用的工具类。
-
-    ToolRunner 会先校验 input_model 和权限，再调用这个类的 call() 方法执行真正逻辑。
-    """
     name = "WebFetch"
     description = (
         "Fetch an http or https URL with SSRF checks. Use this for user-provided or clearly relevant web pages, "
@@ -70,10 +62,6 @@ class WebFetchTool(BaseTool[WebFetchInput, dict]):
         return PermissionDecision("passthrough", updated_input=input)
 
     async def call(self, input: WebFetchInput, ctx: ToolExecutionContext, on_progress=None) -> ToolResult[dict]:
-        """工具执行入口。
-
-        input 是已经通过 Pydantic 校验的参数，ctx 提供 cwd、权限、会话状态等运行环境。
-        """
         url = input.url
         async with httpx.AsyncClient(follow_redirects=False, timeout=input.timeout) as client:
             for _ in range(6):
@@ -108,7 +96,6 @@ class WebFetchTool(BaseTool[WebFetchInput, dict]):
 
 
 def _is_html_content(content_type: str | None) -> bool:
-    """Return whether a response content type should be normalized to Markdown."""
     if not content_type:
         return False
     media_type = content_type.split(";", 1)[0].strip().lower()
@@ -116,7 +103,6 @@ def _is_html_content(content_type: str | None) -> bool:
 
 
 def _html_to_markdown(html: str) -> str:
-    """Convert HTML to Markdown, with a small stdlib fallback for minimal installs."""
     html = _strip_unsafe_html_content(html)
     if _markdownify is not None:
         return _markdownify(html, heading_style="ATX", strip=["script", "style"]).strip()
@@ -127,7 +113,6 @@ def _html_to_markdown(html: str) -> str:
 
 
 def _strip_unsafe_html_content(html: str) -> str:
-    """Remove script/style blocks before markdown conversion."""
     parser = _UnsafeHtmlStripper()
     parser.feed(html)
     parser.close()
@@ -135,7 +120,6 @@ def _strip_unsafe_html_content(html: str) -> str:
 
 
 class _UnsafeHtmlStripper(HTMLParser):
-    """Drop unsafe HTML element contents while preserving other markup."""
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=False)
@@ -180,7 +164,6 @@ class _UnsafeHtmlStripper(HTMLParser):
 
 
 class _PlainMarkdownParser(HTMLParser):
-    """Fallback HTML-to-text Markdown-ish converter used before dependencies are installed."""
 
     _BLOCK_TAGS = {"address", "article", "aside", "blockquote", "div", "footer", "form", "header", "main", "nav", "p", "pre", "section"}
 
@@ -251,7 +234,6 @@ class _PlainMarkdownParser(HTMLParser):
 
 
 def _assert_url_safe(url: str) -> None:
-    """校验 URL 协议和主机，阻止 SSRF 风险目标。"""
     parsed = urlparse(url)
     if parsed.scheme not in {"http", "https"}:
         raise ValueError("Only http and https URLs are allowed.")

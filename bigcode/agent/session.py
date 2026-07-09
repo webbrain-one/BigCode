@@ -1,7 +1,3 @@
-"""AgentSession 是 BigCode 的主控制器。
-
-学习思路：一次用户提问会进入 run_turn_stream()，它负责构造上下文、请求模型、执行工具、保存 transcript/snapshot，并在需要时继续下一轮模型调用。
-"""
 from __future__ import annotations
 
 import asyncio
@@ -70,7 +66,6 @@ AUTO_BACKGROUND_AFTER_SECONDS = 120.0
 
 
 def _resolve_model_ref(input_model: str | None, definition_model: str | None, parent_model_ref: str) -> str:
-    """Resolve model reference, filtering out 'inherit' sentinel value."""
     if input_model and input_model != "inherit":
         return input_model
     if definition_model and definition_model != "inherit":
@@ -79,10 +74,6 @@ def _resolve_model_ref(input_model: str | None, definition_model: str | None, pa
 
 
 class AgentSession:
-    """一次 BigCode 会话的完整状态和主流程。
-
-    它把配置、消息历史、工具注册表、技能、MCP、任务和快照都串起来，是阅读本项目最重要的类。
-    """
     def __init__(
         self,
         config: RuntimeConfig,
@@ -99,18 +90,12 @@ class AgentSession:
         is_main_thread: bool = True,
         initial_messages: list[MessageBase] | None = None,
     ) -> None:
-        """初始化会话状态。
-
-        这里会尝试加载已有快照，创建工具运行器、技能注册表、MCP 管理器、transcript 和 artifact store。
-        """
         explicit_model_ref = model_ref is not None
         self.config = config
         self.persist_snapshot = persist_snapshot
         self.is_main_thread = is_main_thread
         registry_provided = registry is not None
 
-        # session_id 传进来通常表示“恢复旧会话”；能读到 snapshot 时优先复用旧状态，
-        # 读不到时就按新会话处理。这样 resume 和新建会话走同一个初始化路径。
         if persist_snapshot and is_main_thread:
             cleanup_old_sessions(config.project_state_dir)
         snapshot = load_session_snapshot(config.project_state_dir, session_id) if session_id and persist_snapshot else None
@@ -119,8 +104,6 @@ class AgentSession:
         self.task_list_id = (snapshot.task_list_id if snapshot else None) or env_task_list_id or config.task_default_list_id or self.session_id
         self.model_ref = model_ref or (snapshot.model if snapshot else None) or config.default_model_ref
 
-        # 权限上下文会在 Plan Mode、resume 等流程中被修改，所以这里必须复制一份，
-        # 不能直接拿 config.permission_context 原对象来改。
         self.permission_context = _clone_permission_context(config.permission_context)
         if snapshot and snapshot.permission_mode in {"default", "acceptEdits", "plan", "bypassPermissions", "dontAsk", "auto"}:
             self.permission_context.mode = snapshot.permission_mode
@@ -138,12 +121,8 @@ class AgentSession:
         if restored_worktree is not None:
             self.set_effective_cwd(Path(restored_worktree.worktree_path), include_workspace_root=True, save_snapshot=False)
 
-        # 从权限规则推导沙箱配置。沙箱只在 Linux/WSL 上生效，
-        # 且只包裹 Bash 命令。
         self.sandbox_config = None
 
-        # registry 保存工具定义，runner 负责真正执行工具；二者分开后，
-        # 子代理可以拿到“裁剪过的 registry”，但仍复用同一套执行逻辑。
         self.registry = registry or build_default_registry()
         self.runner = ToolRunner(self.registry)
         self.messages: list[MessageBase] = []
@@ -156,8 +135,6 @@ class AgentSession:
             replacements=dict(snapshot.tool_budget_replacements) if snapshot else {},
         )
 
-        # 下面这些字段是 resume 时最需要恢复的会话状态：
-        # 文件快照保护编辑安全，技能/验证命令则影响后续上下文提醒。
         self.read_file_state = ReadFileState.from_snapshot(snapshot.read_file_snapshots) if snapshot else ReadFileState()
         self.loaded_skills: set[str] = set(snapshot.loaded_skills if snapshot else [])
         self.active_skills: dict[str, str] = dict(snapshot.active_skills if snapshot else {})
@@ -198,7 +175,6 @@ class AgentSession:
         self._memory_tasks: set[asyncio.Task[None]] = set()
         self._mcp_discovery_task: asyncio.Task[list[str]] | None = None
 
-        # transcript 是唯一可 replay 的事实源；snapshot 只作为会话列表和兼容缓存。
         self.transcript = Transcript(transcript_path or config.project_state_dir / "transcripts" / f"{self.session_id}.jsonl")
         self._last_state_metadata_payload: dict[str, Any] | None = None
         self.artifact_store = ArtifactStore(config.project_state_dir, self.session_id)
@@ -299,7 +275,6 @@ class AgentSession:
         self._refresh_runtime_and_sandbox()
 
     def _inject_runtime_environment_update_if_needed(self, system_prompt_message: SystemPromptMessage) -> None:
-        """Append current runtime context when a loaded transcript has stale env data."""
 
         if self.team_role != "teammate":
             return
@@ -330,10 +305,6 @@ class AgentSession:
 
     @property
     def model(self) -> ResolvedModel:
-        """根据 model_ref 从配置表中取出当前模型。
-
-        如果没有默认模型或模型名不存在，会提前报错，避免真正请求模型时才失败。
-        """
         if not self.model_ref:
             raise RuntimeError("No default model configured. Add .bigcode/models.json and default_model.")
         model = self.config.models.get(self.model_ref)
@@ -342,13 +313,7 @@ class AgentSession:
         return model
 
     def make_tool_context(self) -> ToolExecutionContext:
-        """构造工具执行上下文。
-
-        ToolRunner 不直接依赖 AgentSession，而是通过这个轻量对象拿 cwd、权限、任务、技能、MCP 等能力。
-        """
         self._refresh_runtime_and_sandbox()
-        # 这里没有复制状态对象，而是把同一批状态引用传给工具。
-        # 所以工具更新 read_file_state、plan_state 等状态时，AgentSession 能立刻看到。
         return ToolExecutionContext(
             cwd=self.runtime_config.cwd,
             workspace_roots=_dedupe_paths([*self.effective_workspace_roots, self.config.project_state_dir]),
@@ -409,7 +374,6 @@ class AgentSession:
         )
 
     def _apply_replayed_state(self, state: SessionState, *, preserve_model_override: bool) -> None:
-        """Apply metadata replayed from the single transcript JSONL file."""
         seen = state.seen_metadata_types
         if "model_set" in seen and state.model and not preserve_model_override:
             self.model_ref = state.model
@@ -470,7 +434,6 @@ class AgentSession:
         save_snapshot: bool = True,
         announce: bool = False,
     ) -> None:
-        """Update the cwd used by tools and prompts without mutating process cwd."""
         previous_cwd = self.effective_cwd
         resolved = cwd.expanduser().resolve(strict=False)
         roots = [resolved] if include_workspace_root else list(self.base_workspace_roots)
@@ -494,17 +457,12 @@ class AgentSession:
             self._save_snapshot()
 
     async def start(self) -> None:
-        """启动会话时的初始化动作。
-
-        它启动后台 MCP discovery，并保存一次快照。
-        """
         await self._run_hook_event(LifecycleEvent.STARTUP.value)
         await self._run_hook_event(LifecycleEvent.SESSION_START.value)
         self._start_mcp_discovery_background()
         self._save_snapshot()
 
     async def handle_command(self, line: str) -> bool:
-        """Compatibility wrapper for tests and callers that used session-level slash commands."""
         from bigcode.ui.repl import BigCodeRepl
 
         return await BigCodeRepl(self).handle_command(line)
@@ -523,7 +481,6 @@ class AgentSession:
             return
 
     async def shutdown(self) -> None:
-        """Release external resources and mark unfinished background work as cancelled."""
         await self._run_hook_event(LifecycleEvent.SESSION_END.value)
         await self._run_hook_event(LifecycleEvent.SHUTDOWN.value)
         if self.team_role == "teammate" and self.teammate_name:
@@ -567,10 +524,6 @@ class AgentSession:
             pass
 
     async def run_turn_stream(self, prompt: str, *, max_steps: int = 50) -> AsyncIterator[AgentEvent]:
-        """执行一次用户输入，并以 AgentEvent 流形式产出进度和结果。
-
-        一次 turn 可能包含多步：模型先回复工具调用，工具执行结果再回填给模型，直到模型输出最终文本或达到 max_steps。
-        """
         def complete(
             stop_reason: TurnStopReason,
             *,
@@ -621,8 +574,6 @@ class AgentSession:
                     attachment_msg = AttachmentMessage(attachment)
                     self.append_message(attachment_msg)
 
-                # 每一步请求模型前都重新构建上下文，因为上一轮工具结果、动态提醒、
-                # Plan Mode 状态等都可能刚刚变化。
                 yield StatusEvent(session_id=self.session_id, status="compact_started", metadata={"step": step, "type": "auto"})
                 budgeted_messages = apply_tool_result_budget(
                     self.messages,
@@ -689,8 +640,6 @@ class AgentSession:
                     turn_completed = True
                     yield complete("end_turn", provider_stop_reason=assistant.stop_reason)
                     return
-                # 模型请求工具时，不直接把结果返回给用户；先执行工具，再把 tool_result
-                # 作为新的用户侧 meta 消息塞回 messages，让模型基于结果继续推理。
                 step_results: list[ToolRunResult[Any]] = []
                 tool_ctx = self.make_tool_context()
                 async for item in self.runner.run_tool_uses(tool_uses, tool_ctx):
@@ -755,7 +704,6 @@ class AgentSession:
         api_messages: list[Any],
         tool_schemas: list[dict[str, Any]],
     ) -> AsyncIterator[AgentEvent | AssistantMessage]:
-        """请求模型流并收集成一条 AssistantMessage。"""
         text_parts: list[str] = []
         thinking_blocks: list[ThinkingBlock] = []
         tool_blocks: list[ToolUseBlock] = []
@@ -805,7 +753,6 @@ class AgentSession:
         abort_event: threading.Event | None = None,
         initial_messages: list[MessageBase] | None = None,
     ) -> dict[str, Any]:
-        """Run a subagent in the foreground until it finishes or is adopted."""
         running = await self.start_running_subagent(
             definition,
             prompt,
@@ -834,7 +781,6 @@ class AgentSession:
         abort_event: threading.Event | None = None,
         initial_messages: list[MessageBase] | None = None,
     ) -> RunningSubagent:
-        """Create one child session and one producer task for a subagent run."""
         if definition.isolation == "worktree":
             return await self._start_running_subagent_with_worktree(
                 definition,
@@ -1095,10 +1041,6 @@ class AgentSession:
         model_ref: str | None = None,
         initial_messages: list[MessageBase] | None = None,
     ) -> dict[str, Any]:
-        """启动后台子代理并立即返回任务 ID。
-
-        真正的子代理运行由 TaskManager 异步管理。
-        """
         running = await self.start_running_subagent(
             definition,
             prompt,
@@ -1154,16 +1096,11 @@ class AgentSession:
             self._save_snapshot()
 
     def _merge_child_written_snapshots(self, child: "AgentSession") -> None:
-        """把子代理写入文件后的快照合并回父会话。
-
-        这样父会话后续编辑同一文件时，能知道最新磁盘状态来自子代理写入。
-        """
         for snapshot in child.read_file_state.snapshots():
             if snapshot.source == "write":
                 self.read_file_state.merge_written_snapshot(snapshot.path, snapshot)
 
     def _capabilities(self) -> list[str]:
-        """生成要注入上下文的外部能力摘要，比如已注册技能和 MCP 状态。"""
         caps = self.skill_registry.capabilities()
         if self.config.mcp_enabled:
             if self.mcp_manager.fastmcp_available:
@@ -1178,7 +1115,6 @@ class AgentSession:
         return caps
 
     async def _sync_mcp_tools_to_registry(self) -> list[str]:
-        """发现 MCP tools，并把它们注册成可被 Tool_Search 加载的动态工具。"""
         if not self.config.mcp_enabled or not self.mcp_manager.fastmcp_available:
             return []
         try:
@@ -1192,7 +1128,6 @@ class AgentSession:
         return added
 
     def _start_mcp_discovery_background(self) -> None:
-        """Start silent MCP discovery without delaying session startup."""
         if not self.is_main_thread:
             return
         if not self.config.mcp_enabled or not self.mcp_manager.fastmcp_available:
@@ -1205,7 +1140,6 @@ class AgentSession:
             self._mcp_discovery_task = None
 
     def _collect_mcp_discovery_background(self) -> None:
-        """Observe completed MCP discovery tasks so exceptions stay silent."""
         task = self._mcp_discovery_task
         if task is None or not task.done():
             return
@@ -1216,7 +1150,6 @@ class AgentSession:
             return
 
     def model_protocol_label(self) -> str:
-        """返回当前模型协议；配置错误时返回占位文本。"""
         if not self.model_ref:
             return "(none)"
         try:
@@ -1225,7 +1158,6 @@ class AgentSession:
             return "(invalid)"
 
     def record_loaded_skill(self, name: str) -> None:
-        """记录本会话已经加载过的技能，并保存快照。"""
         if name not in self.loaded_skills:
             self.loaded_skills.add(name)
             self._save_snapshot()
@@ -1298,7 +1230,6 @@ class AgentSession:
         }
 
     def record_last_verification(self, *, command: str, exit_code: int | None) -> None:
-        """记录最近一次看起来像测试/构建/检查的 Bash 命令及退出码。"""
         self.last_verification = {
             "command": command,
             "exit_code": exit_code,
@@ -1307,18 +1238,12 @@ class AgentSession:
         self._save_snapshot()
 
     def append_message(self, message: MessageBase, *, save_snapshot: bool = True) -> None:
-        """Append one message to the transcript first, then memory.
-
-        The transcript is the durable source of truth. If the write fails, the
-        in-memory message list is left unchanged.
-        """
         self.transcript.append_message(message)
         self.messages.append(message)
         if save_snapshot:
             self._save_snapshot()
 
     def append_messages(self, messages: list[MessageBase], *, save_snapshot: bool = True) -> None:
-        """Append a batch of messages through the same durable path."""
         if not messages:
             return
         for message in messages:
@@ -1327,7 +1252,6 @@ class AgentSession:
             self._save_snapshot()
 
     def _append_compact_records(self, records: list[CompactRecordMessage]) -> None:
-        """把本轮新生成的压缩事件追加到 UI Context 和 transcript。"""
         self.append_messages(records)
 
     def _context_build_deps(self, hook_prompt_messages: list[str]) -> ContextBuildDeps:
@@ -1380,7 +1304,6 @@ class AgentSession:
         return False
 
     def _inject_resume_gap_reminder(self) -> None:
-        """提醒模型恢复旧会话时重新验证磁盘状态。"""
         if not self.messages:
             return
         latest = max((msg.timestamp for msg in self.messages if isinstance(msg, MessageBase)), default=0.0)
@@ -1398,7 +1321,6 @@ class AgentSession:
         self.append_message(reminder, save_snapshot=False)
 
     def _inject_resume_memory_context(self) -> None:
-        """Add current long-term memory index when resuming a frozen prompt."""
         if not self.memory_manager:
             return
         memory = self.memory_manager.load_index_for_prompt()
@@ -1417,7 +1339,6 @@ class AgentSession:
         self.append_message(message, save_snapshot=False)
 
     def _schedule_memory_extraction(self) -> None:
-        """Run long-term memory extraction in the background after a completed turn."""
         if not self.is_main_thread or not self.memory_manager:
             return
         try:
@@ -1435,7 +1356,6 @@ class AgentSession:
         task.add_done_callback(lambda done: self._memory_tasks.discard(done))
 
     async def _summarize_context(self, compact_type: str, content: str) -> str:
-        """用独立模型请求生成 Collapse/Auto Compact 摘要。"""
         if compact_type == "collapse":
             instruction = (
                 "Create a concise context-collapse summary. Preserve user intent, active goals, "
@@ -1541,7 +1461,6 @@ class AgentSession:
         self._last_state_metadata_payload = payload
 
     def _save_snapshot(self) -> None:
-        """Persist recoverable state to transcript metadata and snapshot cache."""
         self._append_session_state_metadata()
         if not self.persist_snapshot:
             return
@@ -1612,7 +1531,6 @@ class AgentSession:
 
 
 def _clone_permission_context(ctx: ToolPermissionContext) -> ToolPermissionContext:
-    """复制权限上下文，避免会话运行时修改污染全局配置对象。"""
     return ToolPermissionContext(
         mode=ctx.mode,
         always_allow=[PermissionRule(**rule.__dict__) for rule in ctx.always_allow],
@@ -1623,14 +1541,12 @@ def _clone_permission_context(ctx: ToolPermissionContext) -> ToolPermissionConte
 
 
 def _create_model_client(model: ResolvedModel) -> Any:
-    """创建模型客户端；测试替换旧 complete 客户端时自动适配成流式接口。"""
     if getattr(ClaudeCompatibleModelClient, "__module__", "") != "bigcode.models.claude_compatible":
         return _CompleteClientAdapter(ClaudeCompatibleModelClient(model))
     return create_client(model)
 
 
 class _CompleteClientAdapter:
-    """把旧 complete() 客户端适配成 stream()，用于保留旧测试和扩展兼容性。"""
 
     def __init__(self, client: Any) -> None:
         self.client = client
@@ -1750,7 +1666,6 @@ def _resolve_linked_git_metadata_paths(cwd: Path) -> tuple[Path | None, Path | N
 
 
 def _total_tokens(messages: list[MessageBase]) -> int:
-    """从 AssistantMessage.usage 中累加 token 数，用于子代理结果统计。"""
     total = 0
     for message in messages:
         if not isinstance(message, AssistantMessage):
@@ -1762,10 +1677,6 @@ def _total_tokens(messages: list[MessageBase]) -> int:
 
 
 def _resolve_subagent_permission_mode(parent_mode: str, definition: AgentDef) -> str:
-    """决定子代理继承或覆盖哪种权限模式。
-
-    父会话如果已经放宽权限，子代理也继承；否则使用子代理定义中的 permission_mode。
-    """
     if parent_mode in {"bypassPermissions", "acceptEdits", "auto"}:
         return parent_mode
     return definition.permission_mode if definition.permission_mode != "default" else "auto"
@@ -1788,9 +1699,6 @@ def _runtime_teammate_definition(session: AgentSession, teammate_agent_type: str
     )
 
 
-# ---------------------------------------------------------------------------
-# Sandbox initialization
-# ---------------------------------------------------------------------------
 
 
 def _init_sandbox_config(
@@ -1800,7 +1708,6 @@ def _init_sandbox_config(
     extra_allow_write: list[Path] | None = None,
     extra_allow_read: list[Path] | None = None,
 ) -> Any | None:
-    """Derive effective sandbox config from permission rules. Returns None if disabled."""
     if config.sandbox_config is None:
         return None
     from bigcode.sandbox import check_dependencies, derive_sandbox_config, detect_platform

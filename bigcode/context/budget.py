@@ -1,11 +1,3 @@
-"""Per-message aggregate tool result budget with freezing.
-
-Applies two thresholds to tool results before they reach the model:
-1. Single-result: > 50K chars -> spill to disk, show <persisted-output> preview
-2. Aggregate: all results in one message > 200K chars -> spill largest until under budget
-
-Decisions are frozen in ToolBudgetState to guarantee prompt cache byte-stability.
-"""
 
 from __future__ import annotations
 
@@ -33,18 +25,12 @@ PERSISTED_TAG = "<persisted-output>"
 
 @dataclass
 class ToolBudgetState:
-    """Frozen decisions for tool result spill/replacement.
-
-    seen_ids: every tool_use_id ever evaluated (decision frozen)
-    replacements: subset of seen_ids that were spilled -> replacement text
-    """
 
     seen_ids: set[str] = field(default_factory=set)
     replacements: dict[str, str] = field(default_factory=dict)
 
 
 def make_persisted_preview(content: Any, artifact_path: str, original_chars: int) -> str:
-    """Build the <persisted-output> preview string for a spilled tool result."""
     size_kb = original_chars // 1000
     preview = _extract_preview_text(content)
     return (
@@ -58,7 +44,6 @@ def make_persisted_preview(content: Any, artifact_path: str, original_chars: int
 
 
 def _extract_preview_text(content: Any) -> str:
-    """Extract the first PREVIEW_CHARS characters from tool result content."""
     if isinstance(content, str):
         return content[:PREVIEW_CHARS]
     if isinstance(content, dict):
@@ -71,14 +56,12 @@ def _extract_preview_text(content: Any) -> str:
 
 
 def _content_chars(content: Any) -> int:
-    """Measure serialized character length of tool result content."""
     if isinstance(content, str):
         return len(content)
     return serialized_chars(content)
 
 
 def _build_tool_name_map(messages: list[MessageBase]) -> dict[str, str]:
-    """Scan AssistantMessages for ToolUseBlocks to build tool_use_id -> tool_name map."""
     name_map: dict[str, str] = {}
     for msg in messages:
         if isinstance(msg, AssistantMessage):
@@ -93,15 +76,8 @@ def apply_tool_result_budget(
     state: ToolBudgetState,
     artifact_store: ArtifactStore,
 ) -> list[MessageBase]:
-    """Return a projected message list with large tool results replaced by previews.
-
-    Does NOT mutate the original messages. Decisions are frozen in *state* so
-    subsequent calls with the same state are zero-cost lookups for frozen results.
-    """
     tool_name_map = _build_tool_name_map(messages)
 
-    # === Pass 0: Categorize ===
-    # (msg_idx, block, content_chars) for results that need fresh evaluation
     fresh_entries: list[tuple[int, ToolResultBlock, int]] = []
 
     for msg_idx, msg in enumerate(messages):
@@ -112,13 +88,10 @@ def apply_tool_result_budget(
                 continue
             tid = block.tool_use_id
 
-            # Already spilled -> skip (cached replacement applied in output build)
             if tid in state.replacements:
                 continue
-            # Already seen and kept -> skip (frozen)
             if tid in state.seen_ids:
                 continue
-            # Already a persisted preview from an external spill path
             if isinstance(block.content, str) and block.content.startswith(PERSISTED_TAG):
                 state.seen_ids.add(tid)
                 state.replacements[tid] = block.content
@@ -127,13 +100,11 @@ def apply_tool_result_budget(
             chars = _content_chars(block.content)
             fresh_entries.append((msg_idx, block, chars))
 
-    # === Pass 1: Single-result threshold ===
     for msg_idx, block, chars in fresh_entries:
         if chars <= SINGLE_RESULT_CHAR_LIMIT:
             continue
         _spill_one(block, chars, tool_name_map, artifact_store, state)
 
-    # === Pass 2: Aggregate threshold (per-message) ===
     msg_entries: dict[int, list[tuple[ToolResultBlock, int]]] = defaultdict(list)
     for msg_idx, block, chars in fresh_entries:
         if block.tool_use_id not in state.replacements:
@@ -152,12 +123,10 @@ def apply_tool_result_budget(
             _spill_one(block, chars, tool_name_map, artifact_store, state)
             total -= chars - len(state.replacements[block.tool_use_id])
 
-    # === Finalize: Freeze remaining fresh as "seen but kept" ===
     for _msg_idx, block, _chars in fresh_entries:
         if block.tool_use_id not in state.seen_ids:
             state.seen_ids.add(block.tool_use_id)
 
-    # === Build output with all known replacements applied ===
     result: list[MessageBase] = []
     for msg in messages:
         if not isinstance(msg, UserMessage):
@@ -196,7 +165,6 @@ def apply_tool_result_budget(
 
 
 def _message_tool_result_total(msg: MessageBase, state: ToolBudgetState) -> int:
-    """Sum serialized chars of all ToolResultBlocks in a message, counting replacements at preview length."""
     if not isinstance(msg, UserMessage):
         return 0
     total = 0
@@ -217,7 +185,6 @@ def _spill_one(
     artifact_store: ArtifactStore,
     state: ToolBudgetState,
 ) -> None:
-    """Write a tool result to disk and record the replacement preview in state."""
     artifact_path: str | None = None
     if isinstance(block.content, dict):
         raw = block.content.get("artifact_path")

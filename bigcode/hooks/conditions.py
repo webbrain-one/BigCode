@@ -1,4 +1,3 @@
-"""Small condition parser used by hook configuration."""
 from __future__ import annotations
 
 import fnmatch

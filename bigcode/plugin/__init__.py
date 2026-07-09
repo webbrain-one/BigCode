@@ -1,4 +1,3 @@
-"""Local BigCode plugin loading."""
 from __future__ import annotations
 
 from .loader import load_plugins

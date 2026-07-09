@@ -1,4 +1,3 @@
-"""权限模式矩阵与通用默认策略。"""
 from __future__ import annotations
 
 from pathlib import Path
@@ -8,13 +7,8 @@ from .models import PermissionTarget
 from .safety import _inside_any, _resolve_existing_or_parent, classify_bash
 
 
-# ---------------------------------------------------------------------------
-# Mode × Category → default effect matrix
-# "allow-workspace" means allow only when path is inside a workspace root.
-# ---------------------------------------------------------------------------
 
 _MODE_MATRIX: dict[tuple[str, str], str] = {
-    # -- default --
     ("default", "read"):     "allow",
     ("default", "write"):    "ask",
     ("default", "edit"):     "ask",
@@ -26,7 +20,6 @@ _MODE_MATRIX: dict[tuple[str, str], str] = {
     ("default", "skill"):    "allow",
     ("default", "state"):    "allow",
 
-    # -- acceptEdits --
     ("acceptEdits", "read"):     "allow",
     ("acceptEdits", "write"):    "allow-workspace",
     ("acceptEdits", "edit"):     "allow-workspace",
@@ -38,7 +31,6 @@ _MODE_MATRIX: dict[tuple[str, str], str] = {
     ("acceptEdits", "skill"):    "allow",
     ("acceptEdits", "state"):    "allow",
 
-    # -- plan --
     ("plan", "read"):     "allow-workspace",
     ("plan", "write"):    "ask",
     ("plan", "edit"):     "ask",
@@ -50,9 +42,6 @@ _MODE_MATRIX: dict[tuple[str, str], str] = {
     ("plan", "skill"):    "allow",
     ("plan", "state"):    "allow",
 
-    # -- dontAsk --
-    # Keep the same default policy shape as "default"; the permission pipeline
-    # converts ordinary ask/passthrough into allow-without-prompt for dontAsk sessions.
     ("dontAsk", "read"):     "allow",
     ("dontAsk", "write"):    "ask",
     ("dontAsk", "edit"):     "ask",
@@ -64,9 +53,6 @@ _MODE_MATRIX: dict[tuple[str, str], str] = {
     ("dontAsk", "skill"):    "allow",
     ("dontAsk", "state"):    "allow",
 
-    # -- bypassPermissions --
-    # Preserve the same base classification as "default"; the pipeline layer
-    # upgrades ordinary ask results to allow after safety/rule checks.
     ("bypassPermissions", "read"):     "allow",
     ("bypassPermissions", "write"):    "ask",
     ("bypassPermissions", "edit"):     "ask",
@@ -78,10 +64,6 @@ _MODE_MATRIX: dict[tuple[str, str], str] = {
     ("bypassPermissions", "skill"):    "allow",
     ("bypassPermissions", "state"):    "allow",
 
-    # -- auto --
-    # This mode is normally handled at the top of decide_permission(), where it
-    # converts every permission decision to allow. The matrix entries keep
-    # direct generic-default callers from treating the mode as unknown.
     ("auto", "read"):     "allow",
     ("auto", "write"):    "allow",
     ("auto", "edit"):     "allow",
@@ -101,42 +83,30 @@ def _apply_generic_defaults(
     target: PermissionTarget,
     ctx: ToolExecutionContext,
 ) -> PermissionDecision:
-    """把 passthrough 结果交给通用权限层补足。
-
-    采用「矩阵查基本值 + overlay」模式：
-    1. plan-file 写入直接 allow（覆盖矩阵）
-    2. 只读 Bash 自动 allow（覆盖矩阵）
-    3. plan 模式下的只读工具自动 allow（覆盖矩阵）
-    4. 矩阵查表得到基本 effect，再解析 workspace-bounded 结果
-    """
     if decision.behavior != "passthrough":
         return decision
 
     mode = ctx.permission_context.mode
     category = target.category
 
-    # -- Overlay 1: plan-file 写入 --
     if mode == "plan" and _is_plan_file_write(target, ctx):
         return PermissionDecision(
             "allow", message="Plan file write allowed in Plan Mode.",
             updated_input=target.raw, decision_reason={"type": "mode"},
         )
 
-    # -- Overlay 2: 只读 Bash 自动放行 --
     if category == "bash" and target.command and classify_bash(target.command) == "read":
         return PermissionDecision(
             "allow", message="Read-only Bash allowed.",
             updated_input=target.raw,
         )
 
-    # -- Overlay 3: plan 模式下的只读工具 --
     if mode == "plan" and _read_only_allowed_in_restricted_mode(tool, target, ctx):
         return PermissionDecision(
             "allow", message="Read-only tool allowed in Plan Mode.",
             updated_input=target.raw, decision_reason={"type": "mode"},
         )
 
-    # -- Primary lookup: mode × category matrix --
     effect = _MODE_MATRIX.get((mode, category))
     if effect is None:
         return PermissionDecision(
@@ -145,7 +115,6 @@ def _apply_generic_defaults(
             updated_input=target.raw,
         )
 
-    # -- Resolve workspace-bounded entries --
     if effect == "allow-workspace" and target.path is not None:
         resolved = _resolve_existing_or_parent(ctx.cwd, target.path)
         if _inside_any(resolved, ctx.workspace_roots):
@@ -153,7 +122,6 @@ def _apply_generic_defaults(
         else:
             effect = "ask"
 
-    # -- Read without path: always allow --
     if effect == "allow-workspace" and target.path is None:
         effect = "allow"
 
@@ -165,12 +133,8 @@ def _apply_generic_defaults(
     )
 
 
-# ---------------------------------------------------------------------------
-# Plan-mode helpers
-# ---------------------------------------------------------------------------
 
 def _is_plan_file_write(target: PermissionTarget, ctx: ToolExecutionContext) -> bool:
-    """Return True when Write/Edit targets the active Plan Mode file."""
 
     if target.tool_name not in {"Write", "Edit"} or target.path is None:
         return False
@@ -189,7 +153,6 @@ def _is_plan_file_write(target: PermissionTarget, ctx: ToolExecutionContext) -> 
 def _read_only_allowed_in_restricted_mode(
     tool: BaseTool | None, target: PermissionTarget, ctx: ToolExecutionContext
 ) -> bool:
-    """Plan/read-only sandbox 中使用 ReadOnly，但不把网络工具纳入静默放行。"""
 
     if target.category in {"write", "edit", "delete", "network"}:
         return False

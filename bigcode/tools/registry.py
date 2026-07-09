@@ -1,7 +1,3 @@
-"""工具注册表。
-
-学习思路：ToolRegistry 负责按名称/别名查工具，并把所有工具的 JSON schema 提供给模型。
-"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -13,17 +9,12 @@ from .base import BaseTool
 
 @dataclass(frozen=True)
 class ToolRoute:
-    """工具路由信息。
-
-    当前大多是 local，保留 metadata 是为了未来支持外部工具来源。
-    """
     kind: str = "local"
     metadata: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
 class ToolSearchMatch:
-    """延迟工具搜索结果。"""
 
     tool: BaseTool
     score: int
@@ -31,18 +22,12 @@ class ToolSearchMatch:
 
 
 class ToolRegistry:
-    """工具名称到工具实例的映射表。
-
-    它同时处理别名，并提供模型需要的工具 schema 列表。
-    """
     def __init__(self) -> None:
-        """初始化工具名表和路由表。"""
         self._tools: dict[str, BaseTool] = {}
         self._routes: dict[str, ToolRoute] = {}
         self._discovered: set[str] = set()
 
     def register(self, tool: BaseTool, *, route: ToolRoute | None = None) -> None:
-        """注册工具主名称和所有别名。"""
         if not getattr(tool, "name", None):
             raise ValueError("tool must declare name")
         if not getattr(tool, "permission_category", None):
@@ -52,7 +37,6 @@ class ToolRegistry:
             self._register_name(alias, tool, route)
 
     def unregister(self, name: str) -> bool:
-        """Unregister a tool by canonical name or alias."""
         tool = self.get(name)
         if tool is None:
             return False
@@ -64,22 +48,18 @@ class ToolRegistry:
         return True
 
     def _register_name(self, name: str, tool: BaseTool, route: ToolRoute | None) -> None:
-        """注册单个工具名或别名，并拒绝重复名称。"""
         if name in self._tools:
             raise ValueError(f"duplicate tool name {name}")
         self._tools[name] = tool
         self._routes[name] = route or ToolRoute()
 
     def get(self, name: str) -> BaseTool | None:
-        """按名称或别名取工具实例。"""
         return self._tools.get(name)
 
     def route_for(self, name: str) -> ToolRoute | None:
-        """查询某个工具名对应的路由信息。"""
         return self._routes.get(name)
 
     def list_tools(self) -> list[BaseTool]:
-        """返回去重后的工具实例列表。"""
         seen: set[int] = set()
         out: list[BaseTool] = []
         for tool in self._tools.values():
@@ -90,7 +70,6 @@ class ToolRegistry:
         return out
 
     def is_deferred(self, tool: BaseTool) -> bool:
-        """判断工具是否默认延迟暴露给模型。"""
         if getattr(tool, "always_load", False):
             return False
         if tool.name == "Tool_Search":
@@ -100,15 +79,12 @@ class ToolRegistry:
         return bool(getattr(tool, "should_defer", False))
 
     def deferred_tools(self) -> list[BaseTool]:
-        """返回所有延迟工具，不区分是否已经被发现。"""
         return [tool for tool in self.list_tools() if self.is_deferred(tool)]
 
     def discovered_tool_names(self) -> set[str]:
-        """返回已经通过 Tool_Search 发现的规范工具名。"""
         return set(self._discovered)
 
     def mark_discovered(self, name: str) -> bool:
-        """把延迟工具标记为已发现；name 可以是主名称或别名。"""
         tool = self.get(name)
         if tool is None or not self.is_deferred(tool):
             return False
@@ -116,7 +92,6 @@ class ToolRegistry:
         return True
 
     def mark_discovered_many(self, names: list[str]) -> list[str]:
-        """批量标记已发现工具，并返回成功发现的规范工具名。"""
         discovered: list[str] = []
         for name in names:
             tool = self.get(name)
@@ -127,12 +102,10 @@ class ToolRegistry:
         return _dedupe(discovered)
 
     def inherit_discoveries_from(self, other: "ToolRegistry") -> None:
-        """复制另一个 registry 中当前 registry 也拥有的发现状态。"""
         for name in other.discovered_tool_names():
             self.mark_discovered(name)
 
     def find_deferred_by_names(self, names: list[str]) -> list[BaseTool]:
-        """按主名称或别名精确查找延迟工具。"""
         matches: list[BaseTool] = []
         for name in names:
             tool = self.get(name)
@@ -143,7 +116,6 @@ class ToolRegistry:
         return _dedupe_tools(matches)
 
     def search_deferred(self, query: str, *, max_results: int = 5) -> list[ToolSearchMatch]:
-        """按名称、别名、描述和 search_hint 检索延迟工具。"""
         terms = _query_terms(query)
         if not terms:
             return []
@@ -156,7 +128,6 @@ class ToolRegistry:
         return matches[:max_results]
 
     def _get_case_insensitive(self, name: str) -> BaseTool | None:
-        """按大小写不敏感名称查找工具，服务 select: 容错。"""
         lowered = name.lower()
         for registered_name, tool in self._tools.items():
             if registered_name.lower() == lowered:
@@ -164,7 +135,6 @@ class ToolRegistry:
         return None
 
     def schemas_for_model(self) -> list[dict[str, Any]]:
-        """把当前已暴露的工具转换成模型 API 需要的 schema 列表。"""
         return [
             {
                 "name": tool.name,
@@ -177,9 +147,6 @@ class ToolRegistry:
 
 
 def build_default_registry() -> ToolRegistry:
-    """创建 BigCode 默认工具注册表。"""
-    # 这些 import 放在函数里面，是为了避免模块导入阶段形成循环依赖。
-    # 只有真正构建默认 registry 时，才需要把所有工具类都加载进来。
     from .bash.Bash import BashTool
     from .edit.Edit import EditTool
     from .glob.Glob import GlobTool
@@ -207,8 +174,6 @@ def build_default_registry() -> ToolRegistry:
 
     registry = ToolRegistry()
 
-    # 这个列表就是模型默认能看到的工具面。注册时 ToolRegistry 会同时注册别名，
-    # 例如 ReadTool.aliases 里的 ReadFile。
     for tool in [
         ReadTool(),
         EditTool(),
@@ -311,7 +276,6 @@ def _dedupe_tools(tools: list[BaseTool]) -> list[BaseTool]:
 
 
 def _schema_description(registry: ToolRegistry, tool: BaseTool) -> str:
-    """Return a detailed model-facing description with stable operational metadata."""
     parts = [" ".join((tool.description or "").split())]
     aliases = ", ".join(getattr(tool, "aliases", ()) or ())
     metadata = [

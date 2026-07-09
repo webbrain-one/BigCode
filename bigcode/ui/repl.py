@@ -1,4 +1,3 @@
-"""Interactive REPL orchestration for the terminal UI."""
 from __future__ import annotations
 
 import asyncio
@@ -18,7 +17,6 @@ _LEAD_MAILBOX_POLL_INTERVAL = 0.5
 
 
 class BigCodeRepl:
-    """Owns terminal-only interaction around an AgentSession."""
 
     def __init__(self, session: Any, *, ui: BigCodeTUI | None = None) -> None:
         self.session = session
@@ -33,7 +31,6 @@ class BigCodeRepl:
         self._lead_mailbox_poll_interval = _LEAD_MAILBOX_POLL_INTERVAL
 
     async def run(self) -> None:
-        """Run the interactive command loop."""
         restore_terminal = _capture_terminal_restore(force_sane=True)
         await self.session.start()
         self.ui.header(self.session.session_id, self.session.model_ref)
@@ -61,7 +58,6 @@ class BigCodeRepl:
             restore_terminal()
 
     async def _run_piped_stdin(self) -> None:
-        """Process each non-empty stdin line as a REPL input."""
         for raw in sys.stdin:
             line = raw.strip()
             if not line:
@@ -78,7 +74,6 @@ class BigCodeRepl:
                 continue
 
     async def _run_tty_loop(self) -> None:
-        """Run prompt_toolkit-backed interactive input."""
         restore_terminal = _capture_terminal_restore(force_sane=True)
         try:
             self.prompt_ui = BigCodePromptUI(history_path=self._repl_history_path(), command_registry=self.command_registry)
@@ -118,7 +113,6 @@ class BigCodeRepl:
             restore_terminal()
 
     async def _read_next_tty_input(self) -> tuple[str, str]:
-        """Read user input, or wake the lead when team mailbox messages arrive."""
         if self.prompt_ui is None:
             raise RuntimeError("Prompt UI is not initialized.")
         if not self._should_watch_lead_mailbox():
@@ -169,13 +163,11 @@ class BigCodeRepl:
         return self.session.config.project_state_dir / "repl_history"
 
     async def approve_tool_action(self, line: str) -> bool:
-        """Approve a single tool action using the active terminal input UI."""
         if self._renderer:
             self._renderer._clear_status()
         return await self.run_terminal_interaction(lambda: read_yes_no_plain(f"{line} [y/N] "))
 
     async def approve_plan_action(self, plan: str, plan_file: str) -> dict[str, object]:
-        """Show a complete plan and collect approval plus optional rejection feedback."""
         if self._renderer:
             self._renderer._clear_status()
         return await self.run_terminal_interaction(lambda: self._read_plan_approval(plan, plan_file))
@@ -196,7 +188,6 @@ class BigCodeRepl:
         return {"approved": approved, "feedback": feedback}
 
     async def run_terminal_interaction(self, callback: Any) -> Any:
-        """Run a blocking terminal interaction while the escape watcher is paused."""
         self._terminal_input_busy.set()
         try:
             if sys.stdin.isatty() and sys.platform != "win32":
@@ -206,7 +197,6 @@ class BigCodeRepl:
             self._terminal_input_busy.clear()
 
     async def run_turn(self, prompt: str, *, allow_escape_cancel: bool) -> None:
-        """Consume and render one session turn."""
         renderer = BigCodeStreamRenderer(self.ui)
         self._renderer = renderer
 
@@ -250,7 +240,6 @@ class BigCodeRepl:
             self._renderer = None
 
     async def _watch_escape_cancel(self, task: asyncio.Task[Any]) -> None:
-        """Cancel the running turn when Esc is pressed outside terminal prompts."""
         if sys.platform == "win32":
             return
         import select
@@ -292,7 +281,6 @@ class BigCodeRepl:
             restore_terminal()
 
     async def handle_command(self, line: str) -> bool:
-        """Handle local slash commands."""
         name, args, is_command = parse_command(line)
         if not is_command:
             return False
@@ -321,7 +309,6 @@ class BigCodeRepl:
         self._dynamic_skill_command_names.update(added)
 
     def status_rows(self) -> dict[str, Any]:
-        """Build rows for /status."""
         return self._status_rows()
 
     def _status_rows(self) -> dict[str, Any]:
@@ -342,17 +329,14 @@ class BigCodeRepl:
 
 
 async def run_repl(session: Any) -> None:
-    """Run a session in the terminal REPL UI."""
     await BigCodeRepl(session).run()
 
 
 def format_exception(exc: Exception) -> str:
-    """把异常转成非空字符串，给命令行显示使用。"""
     return str(exc).strip() or exc.__class__.__name__
 
 
 def _capture_terminal_restore(*, force_sane: bool = False) -> Any:
-    """Capture current terminal attrs and return an idempotent restore callback."""
     if sys.platform == "win32" or not sys.stdin.isatty():
         return lambda: None
     try:
@@ -382,7 +366,6 @@ def _capture_terminal_restore(*, force_sane: bool = False) -> Any:
 
 
 def _sane_terminal_settings(termios: Any, settings: list[Any]) -> list[Any]:
-    """Force essential interactive terminal flags back on."""
     sane = list(settings)
     sane[3] |= termios.ECHO | termios.ICANON | termios.ISIG
     if hasattr(termios, "IEXTEN"):

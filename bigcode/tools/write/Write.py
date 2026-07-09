@@ -1,7 +1,3 @@
-"""Write 工具实现。
-
-学习思路：创建或覆盖文件时会限制在工作区内；覆盖已有文件通常要求先读过并确认未变。
-"""
 from __future__ import annotations
 
 from pydantic import BaseModel
@@ -21,10 +17,6 @@ class WriteInput(BaseModel):
 
 
 class WriteTool(BaseTool[WriteInput, dict]):
-    """一个可被模型调用的工具类。
-
-    ToolRunner 会先校验 input_model 和权限，再调用这个类的 call() 方法执行真正逻辑。
-    """
     name = "Write"
     description = (
         "Create a new workspace text file or replace an entire existing text file. Use this when generating a "
@@ -73,10 +65,6 @@ class WriteTool(BaseTool[WriteInput, dict]):
         return PermissionDecision("passthrough", updated_input=input)
 
     async def call(self, input: WriteInput, ctx: ToolExecutionContext, on_progress=None) -> ToolResult[dict]:
-        """工具执行入口。
-
-        input 是已经通过 Pydantic 校验的参数，ctx 提供 cwd、权限、会话状态等运行环境。
-        """
         resolved = resolve_path(input.file_path, ctx.cwd, ctx.workspace_roots, must_exist=False)
         if not resolved.inside_workspace:
             raise RuntimeError("Write target is outside workspace.")

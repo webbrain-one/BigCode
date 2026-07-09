@@ -1,4 +1,3 @@
-"""Data models for local BigCode plugins."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field

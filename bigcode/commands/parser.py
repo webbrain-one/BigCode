@@ -1,11 +1,9 @@
-"""Slash command parsing and completion helpers."""
 from __future__ import annotations
 
 from bigcode.commands.registry import CommandRegistry
 
 
 def parse_command(text: str) -> tuple[str, str, bool]:
-    """Parse a REPL input line into command name and args."""
     stripped = text.strip()
     if not stripped.startswith("/"):
         return "", "", False
@@ -19,7 +17,6 @@ def parse_command(text: str) -> tuple[str, str, bool]:
 
 
 def complete(registry: CommandRegistry, prefix: str) -> list[tuple[str, str]]:
-    """Return completion rows as (display_text, command_value)."""
     normalized = prefix.strip().lstrip("/").lower()
     matches: list[tuple[str, str]] = []
     seen: set[str] = set()

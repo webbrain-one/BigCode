@@ -19,7 +19,6 @@ class TaskCreateInput(BaseModel):
     blocks: list[str] | None = None
     blocked_by: list[str] | None = None
 
-    # Compatibility with the old team-only task tool.
     title: str | None = None
     assignee: str | None = None
 

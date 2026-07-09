@@ -48,7 +48,6 @@ class AgentToolInput(BaseModel):
 
 
 def _resolve_model_ref(input_model: str | None, definition_model: str | None, parent_model_ref: str) -> str:
-    """Resolve model reference, filtering out 'inherit' sentinel value."""
     if input_model and input_model != "inherit":
         return input_model
     if definition_model and definition_model != "inherit":

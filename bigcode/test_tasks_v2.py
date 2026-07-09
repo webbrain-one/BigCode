@@ -60,7 +60,7 @@ class TaskStoreV2Tests(TestCase):
             task_path = Path(td) / "tasks" / "list" / "1.json"
             self.assertEqual(first.id, "1")
             self.assertTrue(task_path.exists())
-            self.assertEqual(store.get_task("list", "1").subject, "First")  # type: ignore[union-attr]
+            self.assertEqual(store.get_task("list", "1").subject, "First")
 
             self.assertTrue(store.delete_task("list", "1"))
             second = store.create_task("list", {"subject": "Second"})
@@ -139,7 +139,7 @@ class TaskStoreV2Tests(TestCase):
             self.assertFalse(result.claimed)
             self.assertEqual(result.reason, CLAIM_ALREADY_CLAIMED)
             self.assertEqual(result.owner, "alice")
-            self.assertEqual(store.get_task("list", task.id).owner, "alice")  # type: ignore[union-attr]
+            self.assertEqual(store.get_task("list", task.id).owner, "alice")
 
     def test_delete_task_cleans_dependency_references_and_preserves_highwatermark(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -151,7 +151,7 @@ class TaskStoreV2Tests(TestCase):
             self.assertTrue(store.delete_task("list", second.id))
 
             updated_first = store.get_task("list", first.id)
-            self.assertEqual(updated_first.blocks, [])  # type: ignore[union-attr]
+            self.assertEqual(updated_first.blocks, [])
             self.assertEqual((Path(td) / "tasks" / "list" / ".highwatermark").read_text(encoding="utf-8"), "2")
             third = store.create_task("list", {"subject": "Third"})
             self.assertEqual(third.id, "3")
@@ -163,7 +163,7 @@ class TaskStoreV2Tests(TestCase):
 
             updated = store.update_task("list", task.id, {"metadata": {"keep": 3, "drop": None, "new": 4}})
 
-            self.assertEqual(updated.metadata, {"keep": 3, "new": 4})  # type: ignore[union-attr]
+            self.assertEqual(updated.metadata, {"keep": 3, "new": 4})
 
     def test_legacy_title_and_assignee_fields_are_read(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -177,8 +177,8 @@ class TaskStoreV2Tests(TestCase):
 
             task = TaskStore(td).get_task("legacy", "7")
             self.assertIsNotNone(task)
-            self.assertEqual(task.subject, "Legacy title")  # type: ignore[union-attr]
-            self.assertEqual(task.owner, "alice")  # type: ignore[union-attr]
+            self.assertEqual(task.subject, "Legacy title")
+            self.assertEqual(task.owner, "alice")
 
 
 class TaskToolV2Tests(TestCase):
@@ -302,11 +302,11 @@ class TaskToolV2Tests(TestCase):
 
             self.assertFalse(run.is_error)
             self.assertIsNotNone(run.output)
-            self.assertFalse(run.output.data["updated"])  # type: ignore[index]
-            self.assertEqual(run.output.data["reason"], CLAIM_ALREADY_CLAIMED)  # type: ignore[index]
+            self.assertFalse(run.output.data["updated"])
+            self.assertEqual(run.output.data["reason"], CLAIM_ALREADY_CLAIMED)
             task = TaskStore(td).get_task("team", task_id)
-            self.assertEqual(task.owner, "writer-2")  # type: ignore[union-attr]
-            self.assertEqual(task.status, "pending")  # type: ignore[union-attr]
+            self.assertEqual(task.owner, "writer-2")
+            self.assertEqual(task.status, "pending")
 
     def test_explicit_owner_update_reassigns_without_claim_checks(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -387,10 +387,10 @@ class TeamTaskV2Tests(TestCase):
             claimed = _claim_next_available_task(agent, "alice")
 
             self.assertIsNotNone(claimed)
-            self.assertEqual(claimed.id, blocker.id)  # type: ignore[union-attr]
+            self.assertEqual(claimed.id, blocker.id)
             updated = store.get_task("team", blocker.id)
-            self.assertEqual(updated.owner, "alice")  # type: ignore[union-attr]
-            self.assertEqual(updated.status, "in_progress")  # type: ignore[union-attr]
+            self.assertEqual(updated.owner, "alice")
+            self.assertEqual(updated.status, "in_progress")
 
     def test_inprocess_teammate_injects_claimed_task_prompt_into_next_turn(self) -> None:
         async def scenario() -> list[str]:
@@ -421,8 +421,8 @@ class TeamTaskV2Tests(TestCase):
                     )
                     await asyncio.wait_for(second_prompt_seen.wait(), timeout=2)
                     updated = store.get_task("team", task.id)
-                    self.assertEqual(updated.owner, "alice")  # type: ignore[union-attr]
-                    self.assertEqual(updated.status, "in_progress")  # type: ignore[union-attr]
+                    self.assertEqual(updated.owner, "alice")
+                    self.assertEqual(updated.status, "in_progress")
                     prompts = list(agent.prompts)
                     handle.cancel()
                     with suppress(asyncio.CancelledError):
@@ -453,5 +453,5 @@ class TeamTaskV2Tests(TestCase):
             claimed = [(name, task_id) for name, task_id in results if task_id == "1"]
             self.assertEqual(len(claimed), 1)
             task = TaskStore(td).get_task("team", "1")
-            self.assertEqual(task.owner, claimed[0][0])  # type: ignore[union-attr]
-            self.assertEqual(task.status, "in_progress")  # type: ignore[union-attr]
+            self.assertEqual(task.owner, claimed[0][0])
+            self.assertEqual(task.status, "in_progress")

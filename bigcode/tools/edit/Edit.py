@@ -1,7 +1,3 @@
-"""基于字符串替换的编辑工具。
-
-学习思路：编辑前会确认文件已经读过且未被外部改动，避免覆盖用户刚改的内容。
-"""
 from __future__ import annotations
 
 from pydantic import BaseModel
@@ -23,10 +19,6 @@ class EditInput(BaseModel):
 
 
 class EditTool(BaseTool[EditInput, dict]):
-    """一个可被模型调用的工具类。
-
-    ToolRunner 会先校验 input_model 和权限，再调用这个类的 call() 方法执行真正逻辑。
-    """
     name = "Edit"
     description = (
         "Replace text in an existing workspace file that has already been read. Use this for precise, minimal "
@@ -77,10 +69,6 @@ class EditTool(BaseTool[EditInput, dict]):
         return PermissionDecision("passthrough", updated_input=input)
 
     async def call(self, input: EditInput, ctx: ToolExecutionContext, on_progress=None) -> ToolResult[dict]:
-        """工具执行入口。
-
-        input 是已经通过 Pydantic 校验的参数，ctx 提供 cwd、权限、会话状态等运行环境。
-        """
         resolved = resolve_path(input.file_path, ctx.cwd, ctx.workspace_roots, must_exist=True)
         if not resolved.resolved.is_file():
             raise RuntimeError("Edit only supports regular files.")

@@ -1,7 +1,3 @@
-"""把磁盘配置、环境变量和命令行覆盖项合并成 RuntimeConfig。
-
-学习思路：这个文件是启动阶段的配置流水线，先找根目录和配置层，再解析模型、权限、MCP、技能、计划目录等。
-"""
 from __future__ import annotations
 
 import os
@@ -31,7 +27,6 @@ _ENV_VAR_RE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 
 
 def find_repo_root(cwd: Path) -> Path:
-    """从 cwd 向上找 .git 目录，找不到就把 cwd 当作项目根。"""
     cur = cwd.resolve(strict=True)
     for path in [cur, *cur.parents]:
         if (path / ".git").exists():
@@ -45,10 +40,6 @@ def load_runtime_config(
     cli_overrides: dict[str, Any] | None = None,
     env: dict[str, str] | None = None,
 ) -> RuntimeConfig:
-    """加载运行配置的主入口。
-
-    配置来源按 home、repo_root/.bigcode、cwd/.bigcode 叠加，再叠加命令行覆盖和环境变量。
-    """
     env = env or os.environ
     cwd_path = Path(cwd).resolve(strict=True)
     team_repo_override = env.get("BIGCODE_TEAM_REPO_ROOT", "").strip()
@@ -62,8 +53,6 @@ def load_runtime_config(
         else home / "projects" / project_id_for_path(repo_root)
     )
 
-    # 配置是分层加载的：用户级 home 最先读，项目级和当前目录级后读。
-    # 后面的层会覆盖前面的同名字段，因此 cwd/.bigcode 可以覆盖 repo/.bigcode。
     roots = _dedupe_existing(
         [
             home,
@@ -82,11 +71,8 @@ def load_runtime_config(
     cli_overrides = cli_overrides or {}
 
     if cli_overrides:
-        # 命令行参数优先级最高，只覆盖 settings 这一层运行设置。
         settings = deep_merge(settings, cli_overrides)
 
-    # 解析阶段不直接抛出大多数配置错误，而是收集到 errors。
-    # 这样 /doctor 和启动提示可以一次性展示多个问题。
     plugin_roots = _dedupe_paths([root / "plugin" for root in roots])
     plugin_registry = load_plugins(plugin_roots)
     errors.extend(plugin_registry.errors)
@@ -113,20 +99,16 @@ def load_runtime_config(
     elif default_model_ref and models[default_model_ref].context_window is None:
         errors.append(f"default model {default_model_ref!r} has no context_window; compact will use 128000")
 
-    # MCP 的 enabled 开关放在 bigcode.mcp 下；具体 server 列表仍按 mcpServers 解析。
     mcp_settings = deep_merge(settings.get("bigcode", {}).get("mcp", {}) or {}, mcp_json.get("bigcode", {}).get("mcp", {}) or {})
     mcp_enabled = bool(mcp_settings.get("enabled", True))
     mcp_servers = _parse_mcp_servers(mcp_json.get("mcpServers") or {}, errors)
     _merge_plugin_mcp_servers(mcp_servers, plugin_registry.plugins, errors)
 
-    # plan.default_dir 可以写相对路径；相对路径以 cwd 为基准，方便不同项目各自保存计划。
     plan_dir = Path(settings.get("plan", {}).get("default_dir", ".bigcode/plans"))
     if not plan_dir.is_absolute():
         plan_dir = cwd_path / plan_dir
     plan_dir = plan_dir.resolve(strict=False)
 
-    # 技能和 agent 的根目录会保留不存在路径。扫描时会跳过不存在的目录，
-    # 但 /doctor 可以把这些路径展示出来，帮助排查配置。
     skill_roots = _dedupe_paths(
         [
             home / "skills",
@@ -187,7 +169,6 @@ def load_runtime_config(
 
 
 def _load_layered_json(roots: list[Path], filename: str, errors: list[str]) -> dict[str, Any]:
-    """按配置根目录顺序读取同名 JSON，并用 deep_merge 合并。"""
     merged: dict[str, Any] = {}
     for root in roots:
         data, error = read_json_file(root / filename)
@@ -199,7 +180,6 @@ def _load_layered_json(roots: list[Path], filename: str, errors: list[str]) -> d
 
 
 def _load_layered_hooks(roots: list[Path], errors: list[str]) -> list[dict[str, Any]]:
-    """Read hooks from settings files with append semantics instead of deep-merge override semantics."""
     hooks: list[dict[str, Any]] = []
     for root in roots:
         for filename in ("settings.json", "settings.local.json"):
@@ -228,7 +208,6 @@ def _parse_hooks(raw_hooks: list[dict[str, Any]], errors: list[str]) -> list[Any
 
 
 def _dedupe_existing(paths: list[Path]) -> list[Path]:
-    """解析路径并去重；名字保留了 existing，但当前实现不会要求路径真实存在。"""
     seen: set[Path] = set()
     out: list[Path] = []
     for path in paths:
@@ -244,7 +223,6 @@ def _dedupe_existing(paths: list[Path]) -> list[Path]:
 
 
 def _dedupe_paths(paths: list[Path]) -> list[Path]:
-    """对路径列表做 expanduser/resolve 并保持原顺序去重。"""
     seen: set[Path] = set()
     out: list[Path] = []
     for path in paths:
@@ -256,7 +234,6 @@ def _dedupe_paths(paths: list[Path]) -> list[Path]:
 
 
 def _resolve_workspace_roots(cwd: Path, configured: list[Any], errors: list[str]) -> list[Path]:
-    """解析用户配置的 workspace_roots，失败项会写入 errors。"""
     roots = [cwd]
     for item in configured:
         try:
@@ -288,20 +265,12 @@ def _parse_worktree_symlink_directories(data: dict[str, Any], errors: list[str])
 
 
 def _parse_permissions(data: dict[str, Any], errors: list[str]) -> ToolPermissionContext:
-    """把 settings.json 中的 permissions 字段转为 ToolPermissionContext。"""
     mode = data.get("mode", "default")
     if mode not in {"default", "acceptEdits", "plan", "bypassPermissions", "dontAsk", "auto"}:
-        # 配置错误不直接中断启动，而是降级到 default 并记录 warning。
-        # 这样用户还能运行 /doctor 看到完整诊断。
         errors.append(f"invalid permission mode {mode!r}; using default")
         mode = "default"
 
     def rules(key: str) -> list[PermissionRule]:
-        """解析 allow/deny/ask 或 always_* 中的一组规则。
-
-        字符串 Bash 是整工具规则，Bash(pattern) 是内容级规则。
-        字典可以额外指定 tool/tool_name、pattern、behavior 等字段。
-        """
         parsed: list[PermissionRule] = []
         for raw in data.get(key) or []:
             behavior = _behavior_for_key(key)
@@ -330,7 +299,6 @@ def _parse_permissions(data: dict[str, Any], errors: list[str]) -> ToolPermissio
 
 
 def _parse_compact_config(data: dict[str, Any], errors: list[str]) -> CompactConfig:
-    """解析 compact 设置；单项非法时回退该字段默认值。"""
     defaults = CompactConfig()
     if not isinstance(data, dict):
         errors.append("compact settings must be an object; using defaults")
@@ -389,7 +357,6 @@ def _parse_compact_config(data: dict[str, Any], errors: list[str]) -> CompactCon
         auto_keep_files=positive_int("auto_keep_files"),
         auto_keep_conversations=positive_int("auto_keep_conversations"),
     )
-    # 验证比例递增：snip < micro < collapse < fast < 1.0
     if not (0 < config.snip_trigger_ratio < config.micro_trigger_ratio < config.collapse_trigger_ratio < config.fast_trigger_ratio < 1):
         errors.append("compact trigger ratios must increase: snip < micro < collapse < fast < 1.0; using defaults")
         config = CompactConfig(
@@ -411,7 +378,6 @@ def _parse_compact_config(data: dict[str, Any], errors: list[str]) -> CompactCon
 
 
 def _behavior_for_key(key: str) -> str:
-    """根据配置键名 always_allow/always_deny/always_ask 推断行为。"""
     if key.endswith("allow"):
         return "allow"
     if key.endswith("deny"):
@@ -420,7 +386,6 @@ def _behavior_for_key(key: str) -> str:
 
 
 def _parse_models(data: dict[str, Any]) -> tuple[dict[str, ResolvedModel], list[str]]:
-    """解析模型配置，兼容旧嵌套格式和新 provider/model 分离格式。"""
     errors: list[str] = []
     out: dict[str, ResolvedModel] = {}
     providers = data.get("providers") or {}
@@ -433,7 +398,6 @@ def _parse_models(data: dict[str, Any]) -> tuple[dict[str, ResolvedModel], list[
         if info is not None:
             provider_infos[str(provider_name)] = info
 
-    # 旧格式：providers.<name>.models.<key>。
     for provider_name, info in provider_infos.items():
         models = info["raw"].get("models") or {}
         if not models:
@@ -451,7 +415,6 @@ def _parse_models(data: dict[str, Any]) -> tuple[dict[str, ResolvedModel], list[
             ref = f"{provider_name}:{model_key}"
             out[ref] = _resolved_model_from_parts(ref, provider_name, str(model_key), model, info)
 
-    # 新格式：models.<ref>.provider 指向 providers.<name>。
     top_models = data.get("models") or {}
     if top_models:
         if not isinstance(top_models, dict):
@@ -477,7 +440,6 @@ def _parse_models(data: dict[str, Any]) -> tuple[dict[str, ResolvedModel], list[
 
 
 def _parse_provider_info(provider_name: str, provider: Any, errors: list[str]) -> dict[str, Any] | None:
-    """解析 provider 级配置。"""
     if not _NAME_RE.match(provider_name):
         errors.append(f"invalid provider name {provider_name!r}")
         return None
@@ -526,7 +488,6 @@ def _resolved_model_from_parts(
     model: dict[str, Any],
     provider_info: dict[str, Any],
 ) -> ResolvedModel:
-    """把 provider 和 model 两层配置拍平成运行时模型配置。"""
     caps = model.get("capabilities") or {}
     model_id = str(model.get("id") or model.get("model") or model_key)
     max_output_tokens = model.get("max_output_tokens", model.get("max_tokens"))
@@ -554,7 +515,6 @@ def _resolved_model_from_parts(
 
 
 def _parse_api_key_env(*, provider_name: str, raw: Any, errors: list[str]) -> str | None:
-    """校验 api_key_env 是否像环境变量名，而不是把密钥明文写进配置。"""
     if raw is None:
         return None
     if not isinstance(raw, str):
@@ -573,7 +533,6 @@ def _parse_api_key_env(*, provider_name: str, raw: Any, errors: list[str]) -> st
 
 
 def _looks_like_secret(value: str) -> bool:
-    """用简单启发式判断字符串是否像 API key。"""
     lowered = value.lower()
     if lowered.startswith(("sk-", "tp-", "ak-", "pk-")):
         return True
@@ -581,7 +540,6 @@ def _looks_like_secret(value: str) -> bool:
 
 
 def _float_or_none(value: Any) -> float | None:
-    """把配置里的数字转成 float，非法值按未配置处理。"""
     if value is None:
         return None
     if isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -590,7 +548,6 @@ def _float_or_none(value: Any) -> float | None:
 
 
 def _parse_mcp_servers(data: dict[str, Any], errors: list[str]) -> dict[str, McpServerConfig]:
-    """解析 mcp.json 中的 mcpServers。"""
     out: dict[str, McpServerConfig] = {}
     if not isinstance(data, dict):
         errors.append("mcpServers must be an object")
@@ -616,7 +573,6 @@ def _merge_plugin_mcp_servers(mcp_servers: dict[str, McpServerConfig], plugins: 
 
 
 def _instruction_paths(home: Path, repo_root: Path, cwd: Path) -> list[Path]:
-    """按优先级生成可能存在的项目说明文件路径列表。"""
     paths = [
         repo_root / "BIGCODE.md",
         repo_root / ".bigcode" / "BIGCODE.md",
@@ -625,13 +581,9 @@ def _instruction_paths(home: Path, repo_root: Path, cwd: Path) -> list[Path]:
     return _dedupe_paths(paths)
 
 
-# ---------------------------------------------------------------------------
-# Sandbox settings parsing
-# ---------------------------------------------------------------------------
 
 
 def _parse_sandbox_settings(data: dict[str, Any], errors: list[str]) -> SandboxConfig | None:
-    """解析 settings.json 中 sandbox 节，失败时返回 None 并记录 errors。"""
     if not isinstance(data, dict):
         return None
 

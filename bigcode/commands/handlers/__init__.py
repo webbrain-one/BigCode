@@ -1,4 +1,3 @@
-"""Built-in slash commands."""
 from __future__ import annotations
 
 from bigcode.commands.registry import CommandRegistry

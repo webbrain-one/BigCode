@@ -1,4 +1,3 @@
-"""Data models for lifecycle hooks."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field

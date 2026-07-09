@@ -1,7 +1,3 @@
-"""文本搜索工具。
-
-学习思路：它递归读取文本文件并返回最多 1000 条匹配，适合找函数名、配置项或错误信息。
-"""
 from __future__ import annotations
 
 import re
@@ -25,10 +21,6 @@ class GrepInput(BaseModel):
 
 
 class GrepTool(BaseTool[GrepInput, dict]):
-    """一个可被模型调用的工具类。
-
-    ToolRunner 会先校验 input_model 和权限，再调用这个类的 call() 方法执行真正逻辑。
-    """
     name = "Grep"
     description = (
         "Search workspace text files for a string or regular expression. Use this to locate symbols, settings, "
@@ -80,10 +72,6 @@ class GrepTool(BaseTool[GrepInput, dict]):
         return PermissionDecision("ask", message="Read permission required.", updated_input=input)
 
     async def call(self, input: GrepInput, ctx: ToolExecutionContext, on_progress=None) -> ToolResult[dict]:
-        """工具执行入口。
-
-        input 是已经通过 Pydantic 校验的参数，ctx 提供 cwd、权限、会话状态等运行环境。
-        """
         base = resolve_path(input.path or ".", ctx.cwd, ctx.workspace_roots, must_exist=True).resolved
         paths = [base] if base.is_file() else list(base.rglob(input.glob or "*"))
         matcher = re.compile(input.pattern) if input.regex else None

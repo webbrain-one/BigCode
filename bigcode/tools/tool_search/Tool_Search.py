@@ -1,4 +1,3 @@
-"""延迟工具搜索入口。"""
 from __future__ import annotations
 
 from pydantic import BaseModel, Field
@@ -30,7 +29,6 @@ class ToolSearchTool(BaseTool[ToolSearchInput, dict]):
         self._mcp_source_descriptions: list[tuple[str, str]] = []
 
     def set_mcp_sources(self, sources: list[tuple[str, str]]) -> None:
-        """注入 MCP 服务来源，动态更新 description 让模型感知可用服务。"""
         self._mcp_source_descriptions = sources
         if sources:
             lines = [

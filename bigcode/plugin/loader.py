@@ -1,4 +1,3 @@
-"""Scan and validate local BigCode plugins."""
 from __future__ import annotations
 
 import copy
@@ -19,7 +18,6 @@ _MANIFESTS = (
 
 
 def load_plugins(roots: list[Path]) -> PluginRegistry:
-    """Load enabled plugins from roots ordered from low to high priority."""
     registry = PluginRegistry()
     selected: dict[str, LoadedPlugin] = {}
     selected_source: dict[str, str] = {}

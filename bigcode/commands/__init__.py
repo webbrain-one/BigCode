@@ -1,4 +1,3 @@
-"""Slash command package."""
 from __future__ import annotations
 
 from .parser import complete, parse_command

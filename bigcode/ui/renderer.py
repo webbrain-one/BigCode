@@ -1,4 +1,3 @@
-"""Render AgentEvent streams to a terminal UI."""
 from __future__ import annotations
 
 from typing import Any
@@ -10,12 +9,11 @@ try:
     from rich.status import Status
     from rich.text import Text
 except ImportError:
-    Status = None  # type: ignore[assignment]
-    Text = None  # type: ignore[assignment]
+    Status = None
+    Text = None
 
 
 class BigCodeStreamRenderer:
-    """把 AgentEvent 流渲染成人类可读终端输出。"""
 
     def __init__(self, ui: BigCodeTUI) -> None:
         self.ui = ui
@@ -26,7 +24,6 @@ class BigCodeStreamRenderer:
         self.assistant_text = ""
 
     def handle(self, event: Any) -> None:
-        """消费单个 AgentEvent。"""
         event_type = getattr(event, "event_type", "")
         if event_type == "stream":
             if not self._answer_started:
@@ -90,7 +87,6 @@ class BigCodeStreamRenderer:
         self._current_stream_has_text = False
 
     def close(self) -> None:
-        """关闭 Rich 状态/流式文本状态。"""
         self._close_stream()
         self._clear_status()
 

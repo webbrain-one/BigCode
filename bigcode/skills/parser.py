@@ -1,4 +1,3 @@
-"""Parse mewcode-style SKILL.md files."""
 from __future__ import annotations
 
 import ast
@@ -13,8 +12,8 @@ VALID_MODES = {"inline", "fork"}
 VALID_CONTEXTS = {"full", "recent", "none"}
 
 try:
-    import yaml  # type: ignore
-except Exception:  # pragma: no cover - fallback path
+    import yaml
+except Exception:
     yaml = None
 
 
@@ -59,8 +58,8 @@ def parse_skill_file(
         description=description,
         prompt_body=body,
         allowed_tools=allowed_tools,
-        mode=mode,  # type: ignore[arg-type]
-        context=context,  # type: ignore[arg-type]
+        mode=mode,
+        context=context,
         model=model,
         is_directory=True,
         resources=resources,

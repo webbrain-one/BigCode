@@ -1,7 +1,3 @@
-"""把会话消息和少量运行态 metadata 追加保存为 JSONL，并能从磁盘恢复。
-
-学习思路：Message 行保持扁平 message_class 格式；metadata 行用 type=metadata 区分。
-"""
 from __future__ import annotations
 
 import json
@@ -31,7 +27,6 @@ from .messages import (
 
 @dataclass
 class SessionState:
-    """State replayed from metadata rows mixed into the transcript JSONL."""
 
     model: str | None = None
     permission_mode: str = "default"
@@ -56,7 +51,6 @@ class SessionState:
 
 @dataclass
 class TranscriptReplayResult:
-    """Result of replaying a transcript JSONL file."""
 
     messages: list[MessageBase]
     state: SessionState
@@ -66,28 +60,16 @@ class TranscriptReplayResult:
 
 
 class Transcript:
-    """会话 transcript 文件封装。
-
-    负责把消息按 JSONL 追加保存，也负责启动 resume 时把历史消息加载回来。
-    """
     def __init__(self, path: Path) -> None:
-        """保存 transcript 文件路径，真正创建目录发生在 append_jsonl 写入时。"""
         self.path = path
 
     def append(self, message: Any) -> None:
-        """把一条消息序列化后追加到 JSONL transcript。"""
         self.append_message(message)
 
     def append_message(self, message: Any) -> None:
-        """Append a flat Message row to JSONL."""
         append_jsonl(self.path, serialize_message(message))
 
     def append_metadata(self, metadata_type: str, payload: dict[str, Any]) -> None:
-        """Append a flat metadata row to JSONL.
-
-        Metadata rows live in the same file as messages, but filtering rows whose
-        type is "metadata" still leaves a plain Message JSONL transcript.
-        """
         append_jsonl(
             self.path,
             {
@@ -99,11 +81,9 @@ class Transcript:
         )
 
     def load(self) -> list[Any]:
-        """读取 transcript 文件，并尽量恢复其中可识别的消息对象。"""
         return self.replay().messages
 
     def replay(self) -> TranscriptReplayResult:
-        """Replay flat Message rows and metadata rows from the transcript."""
         messages: list[MessageBase] = []
         state = SessionState()
         bad_line_count = 0
@@ -140,14 +120,12 @@ class Transcript:
 
 
 def serialize_message(message: Any) -> dict[str, Any]:
-    """把内部对象转换成可写入 JSON 或传给外部系统的普通结构。"""
     data = to_jsonable(message)
     data["message_class"] = type(message).__name__
     return data
 
 
 def deserialize_message(row: dict[str, Any]) -> Any | None:
-    """把普通 JSON 数据恢复成项目内部对象。"""
     cls = row.get("message_class")
     identity = {
         "uuid": str(row.get("uuid") or "") or None,
@@ -209,7 +187,6 @@ def deserialize_message(row: dict[str, Any]) -> Any | None:
 
 
 def truncate_to_complete_tool_chain(messages: list[Any]) -> list[Any]:
-    """Drop the trailing suffix after the last fully closed tool-call point."""
     pending: set[str] = set()
     last_complete = len(messages)
     for idx, msg in enumerate(messages):
@@ -336,7 +313,6 @@ def _apply_metadata_row(state: SessionState, row: dict[str, Any]) -> bool:
 
 
 def _apply_session_state_snapshot(state: SessionState, payload: dict[str, Any]) -> None:
-    """Accept a compact state snapshot while preserving granular replay fields."""
     if "model" in payload:
         state.model = str(payload["model"]) if payload.get("model") else None
         state.seen_metadata_types.add("model_set")
@@ -425,7 +401,6 @@ def _drop_trailing_thinking_only_assistant(messages: list[MessageBase]) -> list[
 
 
 def _block_from_dict(data: dict[str, Any]) -> Any | None:
-    """把 transcript 里的内容块 dict 恢复为 Text/ToolUse/ToolResult block。"""
     if not isinstance(data, dict):
         return None
     typ = data.get("type")

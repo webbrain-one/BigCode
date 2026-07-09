@@ -1,4 +1,3 @@
-"""Dynamic MCP tool wrappers for BigCode."""
 from __future__ import annotations
 
 import re
@@ -18,7 +17,6 @@ class DynamicMcpToolInput(BaseModel):
 
 
 class DynamicMcpTool(BaseTool[DynamicMcpToolInput, dict]):
-    """把 MCP server 暴露的单个 tool 包成 BigCode BaseTool。"""
 
     input_model = DynamicMcpToolInput
     permission_category = "mcp"
@@ -66,7 +64,6 @@ class DynamicMcpTool(BaseTool[DynamicMcpToolInput, dict]):
 
 
 def register_mcp_tools_from_capabilities(registry: ToolRegistry, capabilities: list[McpCapability]) -> list[str]:
-    """把 MCP tool capability 注册成动态工具，返回新增工具名。"""
 
     added: list[str] = []
     for capability in capabilities:

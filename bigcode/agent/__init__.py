@@ -1,7 +1,3 @@
-"""agent 子包的对外导出。
-
-学习思路：其它模块通常从这里导入 AgentSession 和事件类型，而不用关心它们分别定义在哪个文件。
-"""
 
 from .events import (
     AgentEvent,

@@ -1,4 +1,3 @@
-"""Dynamic tool registration for directory-based skills."""
 from __future__ import annotations
 
 import importlib.util

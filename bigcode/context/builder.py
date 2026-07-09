@@ -1,7 +1,3 @@
-"""把会话历史加工成一次模型请求需要的上下文。
-
-学习思路：主流程是重建动态系统提醒、压缩历史、拼系统提示词，最后规范化为 API message。
-"""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -78,10 +74,6 @@ _TASK_REMINDER_RECENT_ASSISTANT_TURNS = 4
 
 @dataclass
 class ContextBuildDeps:
-    """构建上下文时需要的外部依赖。
-
-    用 dataclass 收集这些参数，是为了避免 build_context_for_api 的函数参数过长。
-    """
     session_id: str
     cwd: object
     instruction_paths: list
@@ -110,7 +102,6 @@ class ContextBuildDeps:
 
 @dataclass
 class ContextBuildResult:
-    """上下文构建结果，包含 system_prompt、内部上下文消息、API 消息和压缩信息。"""
     system_prompt: str
     context_messages: list[MessageBase]
     api_messages: list[Any]
@@ -119,10 +110,6 @@ class ContextBuildResult:
 
 
 async def build_context_for_api(messages: list[MessageBase], deps: ContextBuildDeps) -> ContextBuildResult:
-    """构建模型请求上下文的主入口。
-
-    它先压缩已持久化的消息流，最后使用冻结的 system prompt 转换 API 消息。
-    """
     compact_result = await apply_context_compact(
         messages,
         CompactDeps(
@@ -138,8 +125,6 @@ async def build_context_for_api(messages: list[MessageBase], deps: ContextBuildD
         ),
     )
 
-    # compact_result.projected_messages 是本次模型请求真正使用的消息历史；
-    # 不一定等于 self.messages，因为可能已经被压缩过。
     context_messages = _apply_latest_attachment_semantics(list(compact_result.projected_messages))
     attachments = [
         message.attachment
@@ -147,7 +132,6 @@ async def build_context_for_api(messages: list[MessageBase], deps: ContextBuildD
         if isinstance(message, AttachmentMessage)
     ]
 
-    # 最后一步才把内部消息转 API 格式，这样前面的提醒/compact 都能使用内部结构。
     api_messages = normalize_messages_for_api(deps.system_prompt, context_messages, protocol=deps.protocol)
     return ContextBuildResult(deps.system_prompt, context_messages, api_messages, compact_result, attachments)
 
@@ -186,7 +170,6 @@ _SINGLETON_ATTACHMENT_TYPES = {
 
 
 def _apply_latest_attachment_semantics(messages: list[MessageBase]) -> list[MessageBase]:
-    """Keep append-only attachments in history while projecting current runtime state."""
     seen: set[tuple[str, str]] = set()
     kept_reversed: list[MessageBase] = []
     for message in reversed(messages):
@@ -345,7 +328,6 @@ def _plan_mode_attachments(deps: ContextBuildDeps) -> list[Attachment]:
 
 
 def build_plan_mode_reminder(plan_path: str, plan_exists: bool, iteration: int) -> str:
-    """Return the full or sparse Plan Mode reminder."""
     if plan_exists:
         plan_file_info = (
             f"Plan file: {plan_path}\n"

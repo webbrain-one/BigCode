@@ -1,4 +1,3 @@
-"""Lifecycle events supported by the hook engine."""
 from __future__ import annotations
 
 from enum import StrEnum

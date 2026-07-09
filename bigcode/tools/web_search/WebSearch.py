@@ -1,7 +1,3 @@
-"""占位版网页搜索工具。
-
-学习思路：当前没有真实搜索后端，只返回说明；真实搜索可以通过 MCP 或后续实现接入。
-"""
 from __future__ import annotations
 
 from pydantic import BaseModel
@@ -19,10 +15,6 @@ class WebSearchInput(BaseModel):
 
 
 class WebSearchTool(BaseTool[WebSearchInput, dict]):
-    """一个可被模型调用的工具类。
-
-    ToolRunner 会先校验 input_model 和权限，再调用这个类的 call() 方法执行真正逻辑。
-    """
     name = "WebSearch"
     description = (
         "Search the web only when a real search backend is configured. For current or external facts, prefer a "
@@ -57,15 +49,9 @@ class WebSearchTool(BaseTool[WebSearchInput, dict]):
             return decision
         if ctx.permission_context.mode == "plan":
             return PermissionDecision("passthrough", updated_input=input)
-        # Placeholder WebSearch should fail immediately like a backend connection error.
-        # It should not ask the user for network approval because no real network call will occur.
         return PermissionDecision("allow", message="Placeholder WebSearch allowed to fail fast.", updated_input=input)
 
     async def call(self, input: WebSearchInput, ctx: ToolExecutionContext, on_progress=None) -> ToolResult[dict]:
-        """工具执行入口。
-
-        input 是已经通过 Pydantic 校验的参数，ctx 提供 cwd、权限、会话状态等运行环境。
-        """
         raise RuntimeError(
             "WebSearch backend is not configured. Use Tool_Search to discover MCP search tools or configure a real web search backend."
         )

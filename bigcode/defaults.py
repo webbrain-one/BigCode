@@ -11,7 +11,6 @@ log = logging.getLogger(__name__)
 
 
 def ensure_default_resources(home: Path) -> None:
-    """Seed editable default resources into BIGCODE_HOME without overwriting user files."""
     _seed_default_skills(home / "skills")
     _seed_default_agents(home / "agents")
 

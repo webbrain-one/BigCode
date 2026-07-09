@@ -1,4 +1,3 @@
-"""Lifecycle hook system."""
 from __future__ import annotations
 
 from .engine import HookEngine, HookNotification

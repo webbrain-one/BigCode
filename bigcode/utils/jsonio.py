@@ -1,7 +1,3 @@
-"""JSON/JSONL 读写和可序列化转换工具。
-
-学习思路：项目状态大量写成 JSON 文件，这里统一处理 dataclass、Pydantic、Path 等类型。
-"""
 from __future__ import annotations
 
 import json
@@ -11,7 +7,6 @@ from typing import Any
 
 
 def read_json_file(path: Path) -> tuple[dict[str, Any] | None, str | None]:
-    """读取 JSON 对象文件；不存在返回 (None, None)，错误返回错误字符串。"""
     try:
         with path.open("r", encoding="utf-8") as f:
             data = json.load(f)
@@ -25,7 +20,6 @@ def read_json_file(path: Path) -> tuple[dict[str, Any] | None, str | None]:
 
 
 def write_json_file(path: Path, data: Any) -> None:
-    """原子写入 JSON 文件：先写 .tmp，再 replace 到目标路径。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     with tmp.open("w", encoding="utf-8") as f:
@@ -35,7 +29,6 @@ def write_json_file(path: Path, data: Any) -> None:
 
 
 def append_jsonl(path: Path, data: Any) -> None:
-    """向 JSONL 文件追加一行 JSON，并自动创建父目录。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as f:
         f.write(json.dumps(to_jsonable(data), ensure_ascii=False, sort_keys=True))
@@ -43,7 +36,6 @@ def append_jsonl(path: Path, data: Any) -> None:
 
 
 def read_jsonl(path: Path) -> list[dict[str, Any]]:
-    """读取 JSONL 文件，跳过空行、坏行和非对象行。"""
     rows: list[dict[str, Any]] = []
     if not path.exists():
         return rows
@@ -62,7 +54,6 @@ def read_jsonl(path: Path) -> list[dict[str, Any]]:
 
 
 def to_jsonable(value: Any) -> Any:
-    """递归把 dataclass、Pydantic 模型、Path 等对象转换成 JSON 友好的值。"""
     if is_dataclass(value):
         return {k: to_jsonable(v) for k, v in asdict(value).items()}
     if hasattr(value, "model_dump"):
@@ -77,10 +68,6 @@ def to_jsonable(value: Any) -> Any:
 
 
 def deep_merge(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
-    """递归合并两个 dict。
-
-    overlay 中的值优先；如果两边同一个键都是 dict，则继续深度合并。
-    """
     result = dict(base)
     for key, value in overlay.items():
         if value is None:

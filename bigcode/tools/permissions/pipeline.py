@@ -1,4 +1,3 @@
-"""权限决策管道：decide_permission 及其依赖的构建/检查函数。"""
 from __future__ import annotations
 
 from pathlib import Path
@@ -12,9 +11,6 @@ from .rules import RuleEngine, _decision_from_rule, _is_unrelaxable
 from .safety import check_safety_for_target
 
 
-# ---------------------------------------------------------------------------
-# Engine factory
-# ---------------------------------------------------------------------------
 
 def _engine_from_context(ctx: ToolExecutionContext) -> RuleEngine:
     return RuleEngine(
@@ -24,16 +20,12 @@ def _engine_from_context(ctx: ToolExecutionContext) -> RuleEngine:
     )
 
 
-# ---------------------------------------------------------------------------
-# Main decision pipeline
-# ---------------------------------------------------------------------------
 
 async def decide_permission(
     tool: BaseTool,
     input_model: BaseModel,
     ctx: ToolExecutionContext,
 ) -> PermissionDecision:
-    """按整工具规则、工具内容检查、bypass、整工具 allow 的顺序收敛权限。"""
 
     target = build_permission_target(tool, input_model)
     if ctx.permission_context.mode == "auto":
@@ -45,17 +37,14 @@ async def decide_permission(
         )
     engine = _engine_from_context(ctx)
 
-    # 1. 整工具 deny。只看工具名，不看参数。
     whole_rule = engine.match_tool(target, "deny")
     if whole_rule:
         return _decision_from_rule(whole_rule, "deny", "Denied by explicit tool rule.")
 
-    # 2. 整工具 ask。命中后不执行工具内部检查，也不允许 bypass/allow 放宽。
     whole_rule = engine.match_tool(target, "ask")
     if whole_rule:
         return _decision_from_rule(whole_rule, "ask", "Permission required by explicit tool rule.")
 
-    # 3. 工具检查具体输入。工具负责内容级 deny/safety/ask/allow。
     tool_decision = await tool.check_permissions(input_model, ctx)
     if tool_decision.updated_input is None:
         tool_decision.updated_input = input_model
@@ -65,8 +54,6 @@ async def decide_permission(
     else:
         decision = tool_decision
 
-    # 4. dontAsk 模式下仅放宽 bash-unknown。危险命令、显式规则、路径边界
-    # 仍由前面的 deny/ask 保持不可放宽。
     if ctx.permission_context.mode == "dontAsk" and decision.behavior == "ask":
         if decision.reason == "bash-unknown" and decision.reason_type == "safetyCheck":
             return PermissionDecision(
@@ -76,11 +63,9 @@ async def decide_permission(
                 decision_reason={"type": "mode"},
             )
 
-    # 4b. 不可放宽结果直接返回。
     if _is_unrelaxable(decision):
         return decision
 
-    # 5. dontAsk/bypassPermissions 只放宽普通 ask/passthrough。
     if ctx.permission_context.mode == "dontAsk":
         return PermissionDecision(
             "allow",
@@ -89,19 +74,16 @@ async def decide_permission(
             decision_reason={"type": "mode"},
         )
 
-    # 6. bypassPermissions 只放宽普通 ask/passthrough。
     if ctx.permission_context.mode == "bypassPermissions":
         return PermissionDecision(
             "allow", message="Allowed by bypassPermissions mode.",
             updated_input=input_model, decision_reason={"type": "mode"},
         )
 
-    # 7. 整工具 allow 只能放宽剩余普通结果。
     whole_rule = engine.match_tool(target, "allow")
     if whole_rule:
         return _decision_from_rule(whole_rule, "allow", "Allowed by explicit tool rule.")
 
-    # 8. 使用工具/通用层剩余结果；passthrough 没有自动允许依据，转 ask。
     if decision.behavior == "allow":
         return decision
     if decision.behavior == "ask":
@@ -116,12 +98,8 @@ async def decide_permission(
     return decision
 
 
-# ---------------------------------------------------------------------------
-# Permission target builder
-# ---------------------------------------------------------------------------
 
 def build_permission_target(tool: BaseTool, input_model: BaseModel) -> PermissionTarget:
-    """从 Pydantic 输入模型中抽取 path/command/url 等权限判断字段。"""
 
     data = input_model.model_dump()
     path_value = data.get("file_path") or data.get("path")
@@ -135,14 +113,10 @@ def build_permission_target(tool: BaseTool, input_model: BaseModel) -> Permissio
     )
 
 
-# ---------------------------------------------------------------------------
-# Content-level policy (used by individual tools)
-# ---------------------------------------------------------------------------
 
 def check_content_policy(
     target: PermissionTarget, ctx: ToolExecutionContext
 ) -> PermissionDecision | None:
-    """工具内部可调用的标准内容级权限顺序。"""
 
     engine = _engine_from_context(ctx)
 
@@ -165,16 +139,12 @@ def check_content_policy(
     return None
 
 
-# ---------------------------------------------------------------------------
-# Mode policy (used by individual tools)
-# ---------------------------------------------------------------------------
 
 def check_mode_policy_for_target(
     target: PermissionTarget,
     ctx: ToolExecutionContext,
     tool: BaseTool | None = None,
 ) -> PermissionDecision | None:
-    """工具返回精确 allow 前可调用的模式收紧检查。"""
 
     if ctx.permission_context.mode == "plan":
         from .modes import _is_plan_file_write

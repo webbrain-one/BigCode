@@ -340,7 +340,6 @@ class TaskStore:
                 changed.append(task)
         return changed
 
-    # Compatibility methods for older tests/callers.
     def create(self, task_list_id: str, data: Any) -> str:
         return self.create_task(task_list_id, data).id
 

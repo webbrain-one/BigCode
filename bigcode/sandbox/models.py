@@ -1,4 +1,3 @@
-"""Sandbox configuration data models. Zero external dependencies beyond stdlib."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -30,7 +29,6 @@ class SandboxConfig:
     network: NetworkSandboxConfig = field(default_factory=NetworkSandboxConfig)
     filesystem: FilesystemSandboxConfig = field(default_factory=FilesystemSandboxConfig)
     excluded_commands: list[str] = field(default_factory=list)
-    # Paths that should be scrubbed after each sandboxed command
     scrub_paths: list[str] = field(default_factory=list)
 
 

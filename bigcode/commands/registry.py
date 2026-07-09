@@ -1,4 +1,3 @@
-"""Slash command registry for the interactive REPL."""
 from __future__ import annotations
 
 import asyncio
@@ -8,7 +7,6 @@ from typing import Any, Awaitable, Callable
 
 
 class CommandType(str, Enum):
-    """Classify where a slash command is handled."""
 
     LOCAL = "local"
     LOCAL_UI = "local_ui"
@@ -17,7 +15,6 @@ class CommandType(str, Enum):
 
 @dataclass
 class CommandContext:
-    """Runtime state passed to slash command handlers."""
 
     args: str
     session: Any
@@ -30,7 +27,6 @@ CommandHandler = Callable[[CommandContext], Awaitable[bool | None]]
 
 @dataclass
 class Command:
-    """A registered slash command."""
 
     name: str
     description: str
@@ -43,7 +39,6 @@ class Command:
 
 
 class CommandRegistry:
-    """Register, look up, and list slash commands."""
 
     def __init__(self) -> None:
         self._commands: dict[str, Command] = {}

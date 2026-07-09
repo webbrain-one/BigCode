@@ -1,4 +1,3 @@
-"""Markdown-backed long-term memory storage and extraction."""
 from __future__ import annotations
 
 import asyncio
@@ -89,7 +88,6 @@ class MemoryEntry:
 
 
 class MemoryManager:
-    """Manage user-level and project-level Markdown memories."""
 
     def __init__(self, *, user_memory_dir: Path, project_memory_dir: Path) -> None:
         self.user_memory_dir = user_memory_dir

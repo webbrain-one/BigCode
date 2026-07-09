@@ -1,4 +1,3 @@
-"""Prompt-toolkit input helpers for the terminal UI."""
 from __future__ import annotations
 
 import asyncio
@@ -15,18 +14,17 @@ try:
     from prompt_toolkit.history import FileHistory
     from prompt_toolkit.patch_stdout import patch_stdout
 except ImportError:
-    PromptSession = None  # type: ignore[assignment]
-    Completer = object  # type: ignore[assignment]
-    Completion = None  # type: ignore[assignment]
-    FileHistory = None  # type: ignore[assignment]
-    patch_stdout = None  # type: ignore[assignment]
+    PromptSession = None
+    Completer = object
+    Completion = None
+    FileHistory = None
+    patch_stdout = None
 
 
 INVALID_APPROVAL_PROMPT = "Please type yes/y to allow, no/n or Enter to deny: "
 
 
-class SlashCommandCompleter(Completer):  # type: ignore[misc]
-    """只在输入 / 命令时给出补全候选。"""
+class SlashCommandCompleter(Completer):
 
     def __init__(self, *, command_registry: CommandRegistry | None = None, commands: list[str] | None = None) -> None:
         self.command_registry = command_registry
@@ -49,7 +47,6 @@ class SlashCommandCompleter(Completer):  # type: ignore[misc]
 
 
 class BigCodePromptUI:
-    """prompt_toolkit 驱动的交互式输入和单行审批 UI。"""
 
     def __init__(
         self,
@@ -72,11 +69,9 @@ class BigCodePromptUI:
         self._prompt_async_supports_erase = "erase_when_done" in inspect.signature(self.session.prompt_async).parameters
 
     async def read_prompt(self) -> str:
-        """读取一条用户输入；提交后清理输入框。"""
         return await self._prompt([("class:prompt", "BigCode"), ("", " > ")], erase=True)
 
     async def _prompt(self, message: Any, *, erase: bool) -> str:
-        """调用 prompt_toolkit；旧版本不支持 erase_when_done 时自动降级。"""
         kwargs = {"erase_when_done": True} if erase and self._prompt_async_supports_erase else {}
         with patch_stdout():
             try:
@@ -92,7 +87,6 @@ class BigCodePromptUI:
 
 
 def parse_yes_no(value: str) -> bool | None:
-    """Parse approval input, tolerating quick repeated keypresses."""
     normalized = value.strip().lower()
     if normalized in {"", "n", "no"} or (normalized and set(normalized) == {"n"}):
         return False
@@ -102,7 +96,6 @@ def parse_yes_no(value: str) -> bool | None:
 
 
 def read_yes_no_plain(prompt: str) -> bool:
-    """普通终端 y/n fallback，用于 prompt_toolkit 不可用的审批路径。"""
     while True:
         try:
             value = input(prompt)
@@ -115,7 +108,6 @@ def read_yes_no_plain(prompt: str) -> bool:
 
 
 def read_line_plain(prompt: str) -> str:
-    """Read one plain terminal line, returning an empty string on EOF."""
     try:
         return input(prompt).strip()
     except EOFError:
@@ -123,14 +115,12 @@ def read_line_plain(prompt: str) -> str:
 
 
 async def approve_with_callback_or_stdin(line: str, approve_callback: Any | None) -> bool:
-    """Ask for approval via UI callback when available, otherwise fallback to stdin."""
     if approve_callback is not None:
         return bool(await approve_callback(line))
     return await asyncio.to_thread(read_yes_no_plain, f"{line} [y/N] ")
 
 
 def erase_previous_prompt_line(lines: int = 1) -> None:
-    """Best-effort cleanup for prompt_toolkit versions without erase_when_done."""
     if not sys.stdout.isatty():
         return
     for _ in range(max(1, lines)):

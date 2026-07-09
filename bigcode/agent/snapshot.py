@@ -1,7 +1,3 @@
-"""保存和读取会话快照缓存。
-
-学习思路：真实 resume 以 transcript JSONL replay 为准；这里的 snapshot 主要服务列表展示和旧数据兼容。
-"""
 from __future__ import annotations
 
 import time
@@ -19,10 +15,6 @@ SESSION_COUNTER_FILE = "session_counter"
 
 @dataclass
 class SessionSnapshot:
-    """可持久化的会话快照缓存。
-
-    它保存列表展示所需的摘要状态；真实恢复状态来自 transcript replay。
-    """
     session_id: str
     cwd: str
     repo_root: str
@@ -50,10 +42,6 @@ class SessionSnapshot:
 
 @dataclass(frozen=True)
 class SessionListItem:
-    """结构化结果数据。
-
-    这种 dataclass 主要用于在模块之间传递信息，比直接使用 dict 更容易看出字段含义。
-    """
     session_id: str
     cwd: str
     model: str | None
@@ -64,12 +52,10 @@ class SessionListItem:
 
 
 def session_snapshot_path(project_state_dir: Path, session_id: str) -> Path:
-    """根据项目状态目录和 session_id 计算快照文件路径。"""
     return project_state_dir / "sessions" / f"{session_id}.json"
 
 
 def next_session_id(project_state_dir: Path) -> str:
-    """Allocate a monotonically increasing human-readable session id."""
     counter_path = project_state_dir / SESSION_COUNTER_FILE
     current = _read_counter(counter_path)
     highest = max(current, _highest_session_number(project_state_dir))
@@ -83,7 +69,6 @@ def next_session_id(project_state_dir: Path) -> str:
 
 
 def save_session_snapshot(project_state_dir: Path, snapshot: SessionSnapshot) -> Path:
-    """把 SessionSnapshot 写到 sessions/<session_id>.json。"""
     path = session_snapshot_path(project_state_dir, snapshot.session_id)
     data = to_jsonable(snapshot)
     data["updated_at"] = time.time()
@@ -92,7 +77,6 @@ def save_session_snapshot(project_state_dir: Path, snapshot: SessionSnapshot) ->
 
 
 def load_session_snapshot(project_state_dir: Path, session_id: str) -> SessionSnapshot | None:
-    """从磁盘或配置中加载数据，并转换成项目内部结构。"""
     data, error = read_json_file(session_snapshot_path(project_state_dir, session_id))
     if error or not data:
         return None
@@ -100,11 +84,9 @@ def load_session_snapshot(project_state_dir: Path, session_id: str) -> SessionSn
 
 
 def list_session_snapshots(project_state_dir: Path) -> list[SessionListItem]:
-    """列出可恢复会话，优先读取 snapshot，必要时回退到 transcript。"""
     items: dict[str, SessionListItem] = {}
     sessions_dir = project_state_dir / "sessions"
     if sessions_dir.exists():
-        # 新版本会话都会有 snapshot，里面包含 cwd/model/artifact 等摘要。
         for path in sessions_dir.glob("*.json"):
             data, error = read_json_file(path)
             if error or not data:
@@ -124,8 +106,6 @@ def list_session_snapshots(project_state_dir: Path) -> list[SessionListItem]:
 
     transcripts_dir = project_state_dir / "transcripts"
     if transcripts_dir.exists():
-        # 旧会话或异常情况下可能只有 transcript 没有 snapshot。
-        # 这里仍然列出来，让用户可以看到并尝试恢复。
         for path in transcripts_dir.glob("*.jsonl"):
             session_id = path.stem
             if session_id in items:
@@ -150,7 +130,6 @@ def list_session_snapshots(project_state_dir: Path) -> list[SessionListItem]:
 
 
 def cleanup_old_sessions(project_state_dir: Path, *, max_age_days: int = DEFAULT_MAX_SESSION_AGE_DAYS) -> None:
-    """Remove inactive session metadata, transcripts, and tool artifacts."""
     cutoff = time.time() - max_age_days * 24 * 60 * 60
     for item in list_session_snapshots(project_state_dir):
         if not item.updated_at or item.updated_at >= cutoff:
@@ -213,14 +192,11 @@ def _session_number(session_id: str) -> int:
 
 
 def _snapshot_from_dict(data: dict[str, Any]) -> SessionSnapshot | None:
-    """把 JSON dict 容错转换为 SessionSnapshot。"""
     try:
-        # session_id 是最小必需字段；没有它就无法确定这是谁的快照。
         session_id = str(data["session_id"])
     except Exception:
         return None
 
-    # 下面几个字段历史上可能不存在或类型不对，统一降级为空结构。
     read_file_snapshots = data.get("read_file_snapshots") or []
     if not isinstance(read_file_snapshots, list):
         read_file_snapshots = []
@@ -268,7 +244,6 @@ def _snapshot_from_dict(data: dict[str, Any]) -> SessionSnapshot | None:
 
 
 def _int_or_zero(value: Any) -> int:
-    """把任意值转成 int，失败时返回 0。"""
     try:
         return int(value)
     except (TypeError, ValueError):

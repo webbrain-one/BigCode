@@ -1,7 +1,3 @@
-"""Bash 工具实现。
-
-学习思路：这里只负责运行命令和收集输出；命令是否允许执行由 ToolRunner 调用 permissions.py 判断。
-"""
 from __future__ import annotations
 
 import asyncio
@@ -32,10 +28,6 @@ class BashInput(BaseModel):
 
 
 class BashTool(BaseTool[BashInput, dict]):
-    """一个可被模型调用的工具类。
-
-    ToolRunner 会先校验 input_model 和权限，再调用这个类的 call() 方法执行真正逻辑。
-    """
     name = "Bash"
     description = (
         "Run a shell command from the workspace. Use this for tests, builds, package managers, git inspection, "
@@ -65,24 +57,18 @@ class BashTool(BaseTool[BashInput, dict]):
     async def check_permissions(self, input: BashInput, ctx: ToolExecutionContext) -> PermissionDecision:
         target = build_permission_target(self, input)
 
-        # 1. Content-level deny/ask/allow rules
         decision = check_content_policy(target, ctx)
         if decision:
             return decision
 
-        # 2. Mode policy (plan mode restrictions)
         decision = check_mode_policy_for_target(target, ctx, self)
         if decision:
             return decision
 
-        # 2b. Team lead sessions can integrate teammate commits but cannot
-        # create the final user commit or alter git identity/remotes.
         decision = check_team_lead_git_boundary(target, ctx)
         if decision:
             return decision
 
-        # 3. AutoAllow: when sandbox is active and autoAllow enabled,
-        #    convert "ask" to "allow" but preserve explicit rules
         if _should_auto_allow_bash(input, target, ctx):
             return PermissionDecision(
                 "allow",
@@ -91,7 +77,6 @@ class BashTool(BaseTool[BashInput, dict]):
                 decision_reason={"type": "mode", "sandboxAutoAllow": True},
             )
 
-        # 4. Safety classification
         kind = classify_bash(input.command)
         if kind == "danger":
             return PermissionDecision("deny", message="Dangerous shell command denied.", reason="bash-danger", decision_reason={"type": "safetyCheck"})
@@ -102,10 +87,6 @@ class BashTool(BaseTool[BashInput, dict]):
         return PermissionDecision("passthrough", updated_input=input)
 
     async def call(self, input: BashInput, ctx: ToolExecutionContext, on_progress=None) -> ToolResult[dict]:
-        """工具执行入口。
-
-        input 是已经通过 Pydantic 校验的参数，ctx 提供 cwd、权限、会话状态等运行环境。
-        """
         from bigcode.sandbox import BubblewrapBuilder, scrub_after_command, should_use_sandbox
 
         sandbox_config = getattr(ctx, "sandbox_config", None)
@@ -143,7 +124,6 @@ class BashTool(BaseTool[BashInput, dict]):
             await proc.wait()
             raise
         except asyncio.TimeoutError:
-            # 超时必须杀进程并 wait，避免留下后台子进程。
             proc.kill()
             await proc.wait()
             raise RuntimeError(f"Command timed out after {input.timeout}s")
@@ -159,26 +139,17 @@ class BashTool(BaseTool[BashInput, dict]):
             {
                 "command": input.command,
                 "exit_code": proc.returncode,
-                # 只保留尾部输出。多数命令的错误线索在末尾，也能避免超大输出撑爆上下文。
                 "stdout": stdout.decode(errors="replace")[-100000:],
                 "stderr": stderr_text,
             }
         )
 
 
-# ---------------------------------------------------------------------------
-# Sandbox helpers
-# ---------------------------------------------------------------------------
 
 
 def _should_auto_allow_bash(
     input: BashInput, target: PermissionTarget, ctx: ToolExecutionContext
 ) -> bool:
-    """Return True if this Bash command should be auto-allowed because the
-    OS-level sandbox provides real enforcement.
-
-    Explicit deny/ask rules and dangerous commands ALWAYS override autoAllow.
-    """
     sandbox_config = getattr(ctx, "sandbox_config", None)
     if sandbox_config is None or not sandbox_config.enabled:
         return False
@@ -187,16 +158,13 @@ def _should_auto_allow_bash(
     if input.dangerously_disable_sandbox:
         return False
 
-    # Explicit deny rules override autoAllow
     engine = _engine_from_context(ctx)
     if engine.match_content(target, "deny") or engine.match_tool(target, "deny"):
         return False
 
-    # Explicit ask rules override autoAllow
     if engine.match_content(target, "ask") or engine.match_tool(target, "ask"):
         return False
 
-    # Dangerous commands are never auto-allowed
     if classify_bash(input.command) == "danger":
         return False
 
@@ -204,14 +172,12 @@ def _should_auto_allow_bash(
 
 
 def _create_sandbox_tmp_dir(ctx: ToolExecutionContext) -> str:
-    """Create a temporary directory for sandbox TMPDIR."""
     import tempfile
 
     tmp_dir = tempfile.mkdtemp(prefix="bigcode-sandbox-")
     return tmp_dir
 
 
-# Patterns that indicate a sandbox-related failure (not a transient error)
 _SANDBOX_FAILURE_PATTERNS: list[tuple[re.Pattern, str]] = [
     (re.compile(r"Permission denied"), "filesystem write restriction"),
     (re.compile(r"Read-only file system"), "filesystem write restriction"),
@@ -224,9 +190,6 @@ _SANDBOX_FAILURE_PATTERNS: list[tuple[re.Pattern, str]] = [
 
 
 def _annotate_sandbox_failures(stderr: str) -> str:
-    """If stderr contains signals of a sandbox-enforced failure, append an
-    explanation so the model understands this is a security boundary, not a
-    transient error it should retry with different approaches."""
     if not stderr.strip():
         return stderr
     matched = None

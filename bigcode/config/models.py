@@ -1,7 +1,3 @@
-"""配置层使用的数据模型。
-
-学习思路：这里的 dataclass 不执行业务逻辑，只把"运行时需要的配置"集中成结构化对象，方便其它模块传递。
-"""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -19,10 +15,6 @@ ModelProtocol = Literal["anthropic", "openai"]
 
 @dataclass(frozen=True)
 class ModelCapabilities:
-    """模型能力开关。
-
-    不同 provider/model 支持的图片、工具、并行工具或 thinking 能力会在这里统一描述。
-    """
     supports_images: bool = False
     supports_tools: bool = True
     supports_parallel_tool_calls: bool = False
@@ -31,10 +23,6 @@ class ModelCapabilities:
 
 @dataclass(frozen=True)
 class ResolvedModel:
-    """已经解析完成的模型配置。
-
-    它把 provider 配置和具体模型配置合成一次请求模型所需的全部信息。
-    """
     ref: str
     provider: str
     model_key: str
@@ -53,10 +41,6 @@ class ResolvedModel:
 
 @dataclass(frozen=True)
 class McpServerConfig:
-    """单个 MCP server 的配置包装。
-
-    name 是配置表里的键，config 是原始 server 配置，enabled 控制是否启用。
-    """
     name: str
     config: dict[str, Any]
     enabled: bool = True
@@ -68,36 +52,24 @@ class McpServerConfig:
 
 @dataclass(frozen=True)
 class CompactConfig:
-    """上下文压缩阈值和保护参数。
 
-    各层阈值 = ratio × B，其中 B = C - X - S - R 是运行时根据模型窗口动态计算的有效预算。
-    这样不同窗口的模型自动获得合适的绝对阈值，层级关系始终成立。
-    """
-
-    # --- 各层触发 / 目标比例（作用于 B，不是 C）---
     snip_trigger_ratio: float = 0.65
     snip_target_ratio: float = 0.55
     micro_trigger_ratio: float = 0.75
     collapse_trigger_ratio: float = 0.85
     collapse_target_ratio: float = 0.70
-    # Future reserve only; current automatic scheduling does not run fast compact.
     fast_trigger_ratio: float = 0.93
-    # FULL = 1.0 × B，由传统大压缩使用
 
-    # --- 摘要预留 X 的计算参数 ---
     summary_max_tokens: int = 20000
     summary_min_tokens: int = 4000
-    summary_output_ratio: float = 0.10  # X ≤ C × 10%
+    summary_output_ratio: float = 0.10
 
-    # --- 安全余量 S 的计算参数 ---
     safety_margin_min_tokens: int = 4000
     safety_margin_max_tokens: int = 20000
-    safety_margin_ratio: float = 0.06  # S ≤ C × 6%
+    safety_margin_ratio: float = 0.06
 
-    # --- 工作预留 R ---
     working_reserve_tokens: int = 5000
 
-    # --- 运行参数（未变）---
     time_microcompact_enabled: bool = True
     time_microcompact_gap_minutes: int = 60
     time_microcompact_keep_recent: int = 5
@@ -119,10 +91,6 @@ class CompactConfig:
 
 @dataclass(frozen=True)
 class RuntimeConfig:
-    """BigCode 启动后的总配置对象。
-
-    后续 AgentSession 基本只拿这个对象，不再直接读取 settings/models/mcp 文件。
-    """
     cwd: Path
     repo_root: Path
     bigcode_home: Path

@@ -1,4 +1,3 @@
-"""技能扫描和注册逻辑。"""
 from __future__ import annotations
 
 import importlib.resources
@@ -15,7 +14,6 @@ if TYPE_CHECKING:
 
 
 class SkillRegistry:
-    """内存中的技能注册表，同时保存加载报告和错误。"""
 
     def __init__(self) -> None:
         self._skills: dict[str, SkillDefinition] = {}

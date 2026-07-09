@@ -1,4 +1,3 @@
-"""安全检查、Bash 命令分类与可扩展的危险命令检测器。"""
 from __future__ import annotations
 
 import ipaddress
@@ -18,9 +17,6 @@ from .models import (
     PermissionTarget,
 )
 
-# ---------------------------------------------------------------------------
-# Default dangerous command patterns
-# ---------------------------------------------------------------------------
 
 _DANGEROUS_COMMAND_PATTERNS: list[tuple[re.Pattern, str]] = [
     (re.compile(r"(^|\s)(sudo|su)(\s|$)"), "Privilege escalation commands are denied."),
@@ -29,10 +25,6 @@ _DANGEROUS_COMMAND_PATTERNS: list[tuple[re.Pattern, str]] = [
 
 
 class DangerousCommandDetector:
-    """可扩展的 shell 危险命令检测器。
-
-    内置 sudo/su 和 rm -rf 默认规则，可通过构造器注入或 add_pattern() 扩展。
-    """
 
     def __init__(self, extra_patterns: list[tuple[re.Pattern, str]] | None = None) -> None:
         self._patterns: list[tuple[re.Pattern, str]] = list(_DANGEROUS_COMMAND_PATTERNS)
@@ -40,7 +32,6 @@ class DangerousCommandDetector:
             self._patterns.extend(extra_patterns)
 
     def detect(self, command: str) -> tuple[bool, str | None]:
-        """Return (is_dangerous, reason) for the given command string."""
         stripped = command.strip()
         for pattern, reason in self._patterns:
             if pattern.search(stripped):
@@ -48,20 +39,14 @@ class DangerousCommandDetector:
         return False, None
 
     def add_pattern(self, regex: re.Pattern, reason: str) -> None:
-        """Append a new detection pattern at runtime."""
         self._patterns.append((regex, reason))
 
 
-# Module-level default detector instance
 _default_detector = DangerousCommandDetector()
 
 
-# ---------------------------------------------------------------------------
-# Hard deny (non-configurable safety checks)
-# ---------------------------------------------------------------------------
 
 def check_hard_deny(target: PermissionTarget, ctx: ToolExecutionContext) -> str | None:
-    """执行不能被配置绕过的安全拒绝。"""
 
     if target.path is not None:
         name = target.path.name
@@ -93,9 +78,6 @@ def check_hard_deny(target: PermissionTarget, ctx: ToolExecutionContext) -> str 
     return None
 
 
-# ---------------------------------------------------------------------------
-# Safety check (hard deny + bash classification)
-# ---------------------------------------------------------------------------
 
 _LEAD_FORBIDDEN_GIT_SUBCOMMANDS = {"add", "commit", "config", "push"}
 _GIT_OPTIONS_WITH_VALUE = {
@@ -110,7 +92,6 @@ _GIT_OPTIONS_WITH_VALUE = {
 
 
 def check_team_lead_git_boundary(target: PermissionTarget, ctx: ToolExecutionContext) -> PermissionDecision | None:
-    """Enforce team lead's integrate-only git boundary for Bash commands."""
 
     if target.tool_name != "Bash" or not target.command:
         return None
@@ -146,7 +127,6 @@ def check_team_lead_git_boundary(target: PermissionTarget, ctx: ToolExecutionCon
 def check_safety_for_target(
     target: PermissionTarget, ctx: ToolExecutionContext
 ) -> PermissionDecision | None:
-    """执行不能被配置或 bypass 绕过的输入级安全检查。"""
 
     decision = check_team_lead_git_boundary(target, ctx)
     if decision is not None:
@@ -174,7 +154,6 @@ def check_safety_for_target(
 
 
 def _git_invocations(command: str) -> list[list[str]]:
-    """Return simple git command argv lists split on shell control operators."""
 
     invocations: list[list[str]] = []
     for segment in re.split(r"(?:&&|\|\||;|\|)", command):
@@ -252,12 +231,8 @@ def _is_allowed_no_commit_git_integration(parts: list[str]) -> bool:
     return False
 
 
-# ---------------------------------------------------------------------------
-# Bash command classification
-# ---------------------------------------------------------------------------
 
 def classify_bash(command: str) -> Literal["read", "mutate", "danger", "unknown"]:
-    """把 shell 命令粗分为 read/mutate/danger/unknown。"""
 
     command = command.strip()
     if not command:
@@ -312,12 +287,8 @@ def classify_bash(command: str) -> Literal["read", "mutate", "danger", "unknown"
     return "unknown"
 
 
-# ---------------------------------------------------------------------------
-# Path helpers
-# ---------------------------------------------------------------------------
 
 def _resolve_existing_or_parent(cwd: Path, path: Path) -> Path:
-    """解析已存在路径；新文件则解析其父目录再拼回文件名。"""
 
     candidate = path if path.is_absolute() else cwd / path
     if candidate.exists():
@@ -326,12 +297,10 @@ def _resolve_existing_or_parent(cwd: Path, path: Path) -> Path:
 
 
 def _inside_any(path: Path, roots: list[Path]) -> bool:
-    """判断路径是否在任一允许根目录内部。"""
     return any(_is_relative_to(path, root) for root in roots)
 
 
 def _is_relative_to(path: Path, root: Path) -> bool:
-    """Path.relative_to 的安全包装，用于兼容不存在的路径。"""
     try:
         path.resolve(strict=False).relative_to(root.resolve(strict=False))
         return True
@@ -340,7 +309,6 @@ def _is_relative_to(path: Path, root: Path) -> bool:
 
 
 def _is_unsafe_network_host(hostname: str) -> bool:
-    """判断 URL 主机是否是 localhost、私网、链路本地或保留地址。"""
 
     host = hostname.strip("[]").lower()
     if host in {"localhost", "localhost.localdomain", "metadata.google.internal"} or host.endswith(".localhost"):

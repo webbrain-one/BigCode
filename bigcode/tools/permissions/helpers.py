@@ -1,4 +1,3 @@
-"""工具层权限辅助函数。"""
 from __future__ import annotations
 
 from pydantic import BaseModel
@@ -13,7 +12,6 @@ def allow_with_mode_policy(
     ctx: ToolExecutionContext,
     message: str,
 ) -> PermissionDecision:
-    """Return allow unless the current mode forbids this tool."""
 
     target = build_permission_target(tool, input)
     decision = check_mode_policy_for_target(target, ctx, tool)

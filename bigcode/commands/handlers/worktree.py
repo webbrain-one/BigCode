@@ -1,4 +1,3 @@
-"""Slash command handlers for BigCode worktree management."""
 from __future__ import annotations
 
 import shlex

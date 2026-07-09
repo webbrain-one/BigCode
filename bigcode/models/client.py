@@ -1,4 +1,3 @@
-"""Anthropic/OpenAI SDK 流式模型客户端。"""
 from __future__ import annotations
 
 import asyncio
@@ -56,7 +55,6 @@ except ImportError:
 
 
 class LLMError(Exception):
-    """模型 Provider 错误的统一基类。"""
 
     def __init__(self, message: str, *, status_code: int | None = None) -> None:
         super().__init__(message)
@@ -64,11 +62,10 @@ class LLMError(Exception):
 
 
 class AuthenticationError(LLMError):
-    """API key 缺失、无效或无权限。"""
+    pass
 
 
 class RateLimitError(LLMError):
-    """Provider 限流。"""
 
     def __init__(
         self,
@@ -82,11 +79,10 @@ class RateLimitError(LLMError):
 
 
 class NetworkError(LLMError):
-    """连接失败、DNS、超时等网络层错误。"""
+    pass
 
 
 class LLMClient(ABC):
-    """AgentSession 使用的唯一模型客户端接口。"""
 
     def __init__(self, model: ResolvedModel) -> None:
         self.model = model
@@ -105,7 +101,6 @@ class LLMClient(ABC):
 
 
 def create_client(model: ResolvedModel) -> LLMClient:
-    """根据模型协议创建 SDK 客户端。"""
     if model.protocol == "anthropic":
         return AnthropicClient(model)
     if model.protocol == "openai":
@@ -188,7 +183,6 @@ def _openai_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 class AnthropicClient(LLMClient):
-    """基于 ``anthropic.AsyncAnthropic`` 的流式客户端。"""
 
     def __init__(self, model: ResolvedModel, *, client: Any | None = None) -> None:
         super().__init__(model)
@@ -357,7 +351,6 @@ class AnthropicClient(LLMClient):
 
 
 class OpenAIClient(LLMClient):
-    """基于 ``openai.AsyncOpenAI`` Chat Completions API 的流式客户端。"""
 
     def __init__(self, model: ResolvedModel, *, client: Any | None = None) -> None:
         super().__init__(model)
@@ -475,7 +468,6 @@ class OpenAIClient(LLMClient):
                             state["json"] += partial_args
                             yield ToolCallDelta(id=state["id"], partial_json=partial_args)
 
-                # Finalize tool calls when finish_reason signals completion
                 if finish_reason == "tool_calls" and chunk_finish == finish_reason:
                     for index, state in list(tool_call_states.items()):
                         yield ToolCallComplete(

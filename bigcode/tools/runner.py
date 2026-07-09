@@ -1,7 +1,3 @@
-"""工具执行调度器。
-
-学习思路：模型返回 tool_use 后会进入这里，按校验、权限、执行、截断、记录元数据的顺序处理。
-"""
 from __future__ import annotations
 
 import asyncio
@@ -26,10 +22,6 @@ from .registry import ToolRegistry
 
 @dataclass(frozen=True)
 class ToolUse:
-    """模型返回的单个工具调用请求。
-
-    id 用来和 tool_result 对应；name 是工具名；input 是模型给出的原始参数。
-    """
     id: str
     name: str
     input: dict[str, Any]
@@ -37,7 +29,6 @@ class ToolUse:
 
 @dataclass(frozen=True)
 class _ShellCommandParts:
-    """审批摘要使用的 shell 分段结果。"""
 
     segments: list[str]
     separators: list[str]
@@ -45,24 +36,14 @@ class _ShellCommandParts:
 
 
 class ToolRunner:
-    """统一执行工具调用的调度器。
-
-    它负责并发安全判断、输入校验、权限询问、真正调用工具、截断大结果和事件上报。
-    """
     def __init__(self, registry: ToolRegistry) -> None:
-        """保存工具注册表，后续执行工具时按 name 从这里查找实现。"""
         self.registry = registry
 
     async def run_tool_uses(self, tool_uses: list[ToolUse], ctx: ToolExecutionContext) -> AsyncIterator[Any]:
-        """按顺序执行一批 tool_use，并把安全的只读工具合并并发运行。
-
-        会修改状态的工具必须等前面的安全批次完成后再单独执行。
-        """
         self._ensure_registry_context(ctx)
         safe_batch: list[tuple[int, ToolUse]] = []
 
         async def flush_safe_batch() -> AsyncIterator[Any]:
-            """执行当前累积的并发安全工具批次，并把结果放回原始顺序的位置。"""
             nonlocal safe_batch
             if not safe_batch:
                 return
@@ -114,8 +95,6 @@ class ToolRunner:
                     yield event
                 continue
 
-            # 只读、无状态副作用的工具可以暂存到 safe_batch 里并发执行。
-            # 一旦遇到可能改状态的工具，就先 flush，保持模型给出的工具顺序语义。
             if self._is_concurrency_safe(tool_use, ctx):
                 safe_batch.append((idx, tool_use))
                 continue
@@ -127,10 +106,6 @@ class ToolRunner:
             yield event
 
     async def run_one(self, tool_use: ToolUse, ctx: ToolExecutionContext) -> ToolRunResult[Any]:
-        """执行单个工具并返回最终 ToolRunResult。
-
-        流式事件消费请使用 run_one_stream()；这个兼容入口用于测试和只关心最终结果的调用方。
-        """
         result: ToolRunResult[Any] | None = None
         async for event in self.run_one_stream(tool_use, ctx):
             if isinstance(event, ToolRunResult):
@@ -140,18 +115,12 @@ class ToolRunner:
         return result
 
     async def run_one_stream(self, tool_use: ToolUse, ctx: ToolExecutionContext) -> AsyncIterator[Any]:
-        """执行单个工具调用的完整流程。
-
-        阅读这个方法能看到工具系统的主链路：找工具、Pydantic 校验、权限、call、截断和结果收口。
-        """
         self._ensure_registry_context(ctx)
         started = time.perf_counter()
         from bigcode.agent.events import ToolStarted
 
         yield ToolStarted(session_id=ctx.session_id, tool_use_id=tool_use.id, tool_name=tool_use.name)
 
-        # 第一步：按工具名找到实现。模型可能幻觉出不存在的工具名，
-        # 所以这里必须把未知工具转换成普通 ToolRunResult 错误。
         tool = self.registry.get(tool_use.name)
         if tool is None:
             run_result = self._unknown_tool_result(tool_use)
@@ -169,8 +138,6 @@ class ToolRunner:
             yield run_result
             return
         try:
-            # 第二步：用工具自己的 Pydantic input_model 校验参数。
-            # 校验后得到的是强类型对象，后面的权限和 call 都使用它。
             input_model = tool.input_model.model_validate(tool_use.input)
         except ValidationError as exc:
             run_result = ToolRunResult(tool_use.id, tool.name, is_error=True, error_message=f"Invalid input: {exc}")
@@ -225,7 +192,6 @@ class ToolRunner:
             yield run_result
             return
 
-        # 第三步：统一权限系统收敛成 allow / ask / deny。
         perm = await decide_permission(tool, input_model, ctx)
         if perm.behavior == "deny":
             run_result = ToolRunResult(tool_use.id, tool.name, is_error=True, error_message=perm.message or "Permission denied.")
@@ -278,8 +244,6 @@ class ToolRunner:
                 return
 
         try:
-            # 第四步：真正执行工具。工具内部抛异常也会被包装成 ToolRunResult，
-            # 这样模型能收到失败原因，而不是让整个 session 崩掉。
             def on_progress(progress: Any) -> None:
                 from bigcode.agent.events import ToolProgress
 
@@ -300,7 +264,6 @@ class ToolRunner:
         except Exception as exc:
             run_result = ToolRunResult(tool_use.id, tool.name, is_error=True, error_message=str(exc))
 
-        # 第五步：大结果先落盘成 artifact，再把上下文里的结果裁剪到安全大小。
         self._offload_large_result(run_result, tool.max_result_chars, ctx)
         run_result = limit_tool_run_result(run_result, tool.max_result_chars)
         self._record_metadata_carryover(tool.name, input_model.model_dump(), run_result, ctx)
@@ -310,7 +273,6 @@ class ToolRunner:
         yield run_result
 
     def _aborted_result(self, tool_use: ToolUse, ctx: ToolExecutionContext) -> list[Any]:
-        """当会话收到 abort 信号时，为还没运行的工具生成一个统一的错误结果。"""
         started = time.perf_counter()
         from bigcode.agent.events import ToolStarted
 
@@ -327,7 +289,6 @@ class ToolRunner:
         ]
 
     def _unknown_tool_result(self, tool_use: ToolUse, *, message: str | None = None) -> ToolRunResult[Any]:
-        """Build the standard unknown-tool result used for absent or undiscovered tools."""
         return ToolRunResult(
             tool_use.id,
             tool_use.name,
@@ -366,10 +327,6 @@ class ToolRunner:
         tool_name: str,
         result: ToolRunResult[Any],
     ) -> list[Any]:
-        """工具执行结束的统一收口点。
-
-        它补充耗时事件，错误时额外发送 ErrorEvent，然后返回 ToolRunResult。
-        """
         duration_ms = int((time.perf_counter() - started) * 1000)
         from bigcode.agent.events import ErrorEvent, ToolCompleted
 
@@ -406,7 +363,6 @@ class ToolRunner:
         *,
         approval_lines: list[str] | None = None,
     ) -> tuple[bool, str]:
-        """统一处理权限 ask。"""
         if ctx.permission_context.mode == "dontAsk" or ctx.permission_context.should_avoid_permission_prompts:
             return False, "mode"
         if ctx.is_non_interactive_session:
@@ -419,10 +375,6 @@ class ToolRunner:
         return True, "user"
 
     def _is_concurrency_safe(self, tool_use: ToolUse, ctx: ToolExecutionContext) -> bool:
-        """判断某个工具调用能否和其它工具并发运行。
-
-        当前并发语义跟随工具自己的只读判断。
-        """
         tool = self.registry.get(tool_use.name)
         if tool is None:
             return False
@@ -433,12 +385,10 @@ class ToolRunner:
         return tool.is_read_only(input_model, ctx)
 
     def _ensure_registry_context(self, ctx: ToolExecutionContext) -> None:
-        """让工具调用能访问当前 registry，例如 Tool_Search 标记 discovered 工具。"""
         if ctx.tool_registry is None:
             ctx.tool_registry = self.registry
 
     def _offload_large_result(self, result: ToolRunResult[Any], max_chars: int, ctx: ToolExecutionContext) -> None:
-        """把超大工具结果写入 artifact 文件，并把 artifact 元数据塞回结果里。"""
         if result.output is None or ctx.artifact_store is None:
             return
         original_chars = serialized_chars(result.output.data)
@@ -459,8 +409,6 @@ class ToolRunner:
             "original_chars": record.original_chars,
         }
 
-        # metadata 同时放在 run_result 和 output.metadata 两处，是为了兼容不同读取路径：
-        # normalizer 会合并两边 metadata，event/UI 层也可能直接看 run_result.metadata。
         result.metadata = {**result.metadata, **metadata}
         result.output.metadata = {**result.output.metadata, **metadata}
         if result.tool_name == "Read" and isinstance(result.output.data, dict):
@@ -469,10 +417,6 @@ class ToolRunner:
                 ctx.read_file_state.mark_partial_view(Path(file_path))
 
     def _record_metadata_carryover(self, tool_name: str, tool_input: dict[str, Any], result: ToolRunResult[Any], ctx: ToolExecutionContext) -> None:
-        """把工具结果带来的会话状态变化同步回 AgentSession。
-
-        例如 SkillLoad 会登记已加载技能，测试类 Bash 命令会登记 last_verification。
-        """
         if not ctx.agent_session:
             return
         if tool_name == "SkillLoad" and not result.is_error:
@@ -511,7 +455,6 @@ def _tool_result_message(run_result: ToolRunResult[Any]) -> str:
 
 
 async def _approve_line(line: str, ctx: ToolExecutionContext) -> bool:
-    """审批单行动作；交互式 UI 可通过 context 注入 transient prompt。"""
     if ctx.approval_cache is not None and line in ctx.approval_cache:
         return ctx.approval_cache[line]
     if ctx.approval_callback is not None:
@@ -524,7 +467,6 @@ async def _approve_line(line: str, ctx: ToolExecutionContext) -> bool:
 
 
 def _read_yes_no(prompt: str) -> bool:
-    """读取明确 yes/no 的确认输入；EOF 或空回车按拒绝处理。"""
     from bigcode.ui.prompt import INVALID_APPROVAL_PROMPT, parse_yes_no
 
     while True:
@@ -543,10 +485,6 @@ _MAX_INLINE_CHARS = 180
 
 
 def _format_permission_prompt(tool_name: str, message: str, input_model: Any, ctx: ToolExecutionContext) -> str:
-    """生成给用户看的单行审批提示。
-
-    权限决策本身仍然在 permissions.py 中完成；这里只把工具调用翻译成用户能快速判断的动作摘要。
-    """
     data = input_model.model_dump() if hasattr(input_model, "model_dump") else {}
     summary = _permission_summary(tool_name, data, ctx)
     if message:
@@ -555,7 +493,6 @@ def _format_permission_prompt(tool_name: str, message: str, input_model: Any, ct
 
 
 def _permission_approval_lines(tool_name: str, data: dict[str, Any], ctx: ToolExecutionContext) -> list[str]:
-    """生成逐条、单行审批提示。"""
     if tool_name == "Bash":
         command = str(data.get("command") or "").strip()
         parsed = _split_shell_command(command)
@@ -582,7 +519,6 @@ def _permission_approval_lines(tool_name: str, data: dict[str, Any], ctx: ToolEx
 
 
 def _permission_summary(tool_name: str, data: dict[str, Any], ctx: ToolExecutionContext) -> str:
-    """按工具类型生成一句话动作摘要。"""
     if tool_name == "Bash":
         return _bash_permission_summary(str(data.get("command") or ""), ctx)
 
@@ -624,7 +560,6 @@ def _permission_summary(tool_name: str, data: dict[str, Any], ctx: ToolExecution
 
 
 def _bash_permission_summary(command: str, ctx: ToolExecutionContext) -> str:
-    """把常见 shell 命令翻译成更具体的动作。"""
     command = command.strip()
     if not command:
         return "需要执行空命令"
@@ -643,7 +578,6 @@ def _bash_permission_summary(command: str, ctx: ToolExecutionContext) -> str:
 
 
 def _simple_bash_action(segment: str, ctx: ToolExecutionContext) -> str:
-    """把一段不含 shell 控制符的简单命令翻译成动作。"""
     try:
         parts = shlex.split(segment)
     except ValueError:
@@ -691,10 +625,6 @@ def _simple_bash_action(segment: str, ctx: ToolExecutionContext) -> str:
 
 
 def _split_shell_command(command: str) -> _ShellCommandParts:
-    """按 shell 控制符分段，同时识别不适合推断的复杂语法。
-
-    这不是完整 shell 解析器；它只服务审批摘要。遇到容易误判的语法时返回 is_complex。
-    """
     segments: list[str] = []
     separators: list[str] = []
     buf: list[str] = []
@@ -751,7 +681,6 @@ def _split_shell_command(command: str) -> _ShellCommandParts:
 
 
 def _flush_shell_segment(buf: list[str], segments: list[str]) -> None:
-    """把当前字符缓冲区压成一个命令段。"""
     segment = "".join(buf).strip()
     if segment:
         segments.append(segment)
@@ -759,7 +688,6 @@ def _flush_shell_segment(buf: list[str], segments: list[str]) -> None:
 
 
 def _git_bash_action(parts: list[str], segment: str) -> str:
-    """给常见 Git 子命令生成更明确的摘要。"""
     if len(parts) < 2:
         return "执行 Git 命令：git"
     sub = parts[1]
@@ -775,12 +703,10 @@ def _git_bash_action(parts: list[str], segment: str) -> str:
 
 
 def _external_permission_summary(tool_name: str, data: dict[str, Any]) -> str:
-    """把 MCP 工具调用压缩成一句话。"""
     return f"需要使用 {tool_name}"
 
 
 def _shell_targets(parts: list[str], *, options_with_values: set[str] | None = None) -> list[str]:
-    """从简单 shell 参数中取出非 option 的目标路径。"""
     options_with_values = options_with_values or set()
     targets: list[str] = []
     option_mode = True
@@ -802,19 +728,16 @@ def _shell_targets(parts: list[str], *, options_with_values: set[str] | None = N
 
 
 def _target_count_label(targets: list[str]) -> str:
-    """根据目标数量生成中文数量短语。"""
     return "文件/路径" if len(targets) == 1 else f" {len(targets)} 个文件/路径"
 
 
 def _format_targets(targets: list[str], ctx: ToolExecutionContext) -> str:
-    """展示一个或多个 shell 目标，最多展开三个。"""
     shown = [_short_shell_path(target, ctx) for target in targets[:3]]
     suffix = f" 等 {len(targets)} 项" if len(targets) > 3 else ""
     return _inline_preview(", ".join(shown) + suffix)
 
 
 def _short_shell_path(value: Any, ctx: ToolExecutionContext) -> str:
-    """shell 参数可能包含变量或通配符，这类参数保持原样。"""
     text = str(value)
     if any(marker in text for marker in ("*", "?", "$", "`", "~")):
         return _inline_preview(text, max_chars=120)
@@ -822,12 +745,10 @@ def _short_shell_path(value: Any, ctx: ToolExecutionContext) -> str:
 
 
 def _short_path(value: Any, ctx: ToolExecutionContext) -> str:
-    """路径展示统一走绝对路径，并限制长度。"""
     return _inline_preview(_display_path(value, ctx), max_chars=140)
 
 
 def _display_path(value: Any, ctx: ToolExecutionContext) -> str:
-    """把相对路径展示成基于 cwd 的绝对路径，方便用户确认影响范围。"""
     if value is None:
         return "(missing)"
     path = str(value)
@@ -841,14 +762,12 @@ def _display_path(value: Any, ctx: ToolExecutionContext) -> str:
 
 
 def _line_count(text: str) -> int:
-    """统计适合展示给用户的文本行数。"""
     if not text:
         return 0
     return text.count("\n") + (0 if text.endswith("\n") else 1)
 
 
 def _inline_preview(value: Any, *, max_chars: int = _MAX_INLINE_CHARS) -> str:
-    """把任意文本压成一行短摘要。"""
     text = _redact_inline(str(value))
     text = " ".join(text.split())
     if not text:
@@ -859,13 +778,11 @@ def _inline_preview(value: Any, *, max_chars: int = _MAX_INLINE_CHARS) -> str:
 
 
 def _safe_inline_json(value: Any) -> str:
-    """把兜底工具输入转成单行 JSON 摘要。"""
     safe_value = _sanitize_for_prompt(value)
     return _inline_preview(json.dumps(safe_value, ensure_ascii=False, sort_keys=True))
 
 
 def _sanitize_for_prompt(value: Any, *, key: str = "") -> Any:
-    """递归清理要展示的工具输入。"""
     if key and _SENSITIVE_FIELD_RE.search(key):
         return "<redacted>"
     if isinstance(value, dict):
@@ -882,12 +799,10 @@ def _sanitize_for_prompt(value: Any, *, key: str = "") -> Any:
 
 
 def _redact_inline(text: str) -> str:
-    """尽量隐藏命令或普通字符串里常见的明文密钥写法。"""
     return re.sub(r"(?i)(api[_-]?key|token|password|secret|authorization)=([^\s]+)", r"\1=<redacted>", text)
 
 
 def _is_verification_command(command: str) -> bool:
-    """粗略判断 Bash 命令是否是测试、构建或 lint，用于记录最近验证命令。"""
     lowered = command.strip().lower()
     if not lowered:
         return False

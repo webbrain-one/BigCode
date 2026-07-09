@@ -1,4 +1,3 @@
-"""基于持久化压缩记录生成稳定的模型上下文投影。"""
 from __future__ import annotations
 
 import json
@@ -44,7 +43,6 @@ SummaryCallback = Callable[[str, str], Awaitable[str]]
 
 @dataclass
 class ContextCompactState:
-    """只保存不能从 UI Context 重建的运行时压缩状态。"""
 
     turn_index: int = 0
     step_index: int = 0
@@ -58,7 +56,6 @@ class ContextCompactState:
 
 @dataclass
 class CompactDeps:
-    """Compact 算法需要的稳定配置和外部能力。"""
 
     config: CompactConfig = field(default_factory=CompactConfig)
     state: ContextCompactState = field(default_factory=ContextCompactState)
@@ -73,7 +70,6 @@ class CompactDeps:
 
 @dataclass
 class ContextCompactResult:
-    """一次压缩调度的投影和新增持久化事件。"""
 
     projected_messages: list[MessageBase]
     records_to_append: list[CompactRecordMessage] = field(default_factory=list)
@@ -92,7 +88,6 @@ class ContextCompactResult:
 
 @dataclass
 class FastCompactResult:
-    """快速压缩的结构化结果；当前版本保留为未启用扩展点。"""
 
     messages: list[MessageBase]
     attempted: bool = False
@@ -117,23 +112,19 @@ class MessageGroup:
 
 @dataclass
 class CompactBudget:
-    """运行时根据模型窗口动态计算的所有压缩阈值（绝对 token 数）。
-
-    B = C - X - S - R，各层阈值 = ratio × B。
-    """
 
     context_window: int
-    effective_budget: int  # B
-    summary_reserve: int  # X
-    safety_margin: int  # S
-    working_reserve: int  # R
+    effective_budget: int
+    summary_reserve: int
+    safety_margin: int
+    working_reserve: int
     snip_trigger: int
     snip_target: int
     micro_trigger: int
     collapse_trigger: int
     collapse_target: int
     fast_trigger: int
-    full_trigger: int  # = B
+    full_trigger: int
     blocked: int
 
 
@@ -142,13 +133,6 @@ def compute_compact_budget(
     max_output_tokens: int | None,
     config: CompactConfig,
 ) -> CompactBudget:
-    """根据模型窗口和配置计算运行时压缩预算。
-
-    X = clamp(C × summary_output_ratio, summary_min_tokens, min(summary_max_tokens, max_output_tokens))
-    S = clamp(C × safety_margin_ratio, safety_margin_min_tokens, safety_margin_max_tokens)
-    R = working_reserve_tokens
-    B = C - X - S - R
-    """
     C = context_window
 
     X = min(
@@ -189,13 +173,6 @@ async def apply_context_compact(
     *,
     force_auto: bool = False,
 ) -> ContextCompactResult:
-    """重放已有记录，再按轻量降载和一个主策略生成新记录。
-
-    自动路径中，snip/time_micro 是前置轻量降载；主策略当前只会在
-    context_collapse 和传统 auto compact 之间选择一个。fast compact
-    还没有真实实现，因此不会被自动调度。手动 /compact 通过
-    force_auto=True 固定使用传统 auto compact。
-    """
     deps = deps or CompactDeps()
     budget = compute_compact_budget(deps.context_window, None, deps.config)
     working = list(messages)
@@ -333,7 +310,6 @@ async def apply_context_compact(
 
 
 def replay_compact_records(messages: list[MessageBase]) -> list[MessageBase]:
-    """从完整 UI 事件流确定性重放当前有效的 API Context 投影。"""
     records = [message for message in messages if isinstance(message, CompactRecordMessage)]
     superseded = {
         record_id
@@ -381,7 +357,6 @@ def replay_compact_records(messages: list[MessageBase]) -> list[MessageBase]:
 
 
 def estimate_context_tokens(messages: list[MessageBase], deps: CompactDeps) -> int:
-    """估算完整请求输入，包括固定 prompt、工具 schema 和持久化消息。"""
     total = estimate_messages_tokens(messages)
     total += estimate_text_tokens(deps.system_prompt)
     if deps.tool_schemas:
@@ -390,12 +365,6 @@ def estimate_context_tokens(messages: list[MessageBase], deps: CompactDeps) -> i
 
 
 def _estimate_tokens_anchored(messages: list[MessageBase], deps: CompactDeps) -> int:
-    """以最后一次 API 真实 usage 为锚点，只对锚点之后的新消息做增量估算。
-
-    锚点 = 最后一个 AssistantMessage.usage 中 input + cache_read + cache_creation + output 的总和。
-    增量 = 锚点消息之后新增的消息的 token 估算值。
-    若找不到锚点（首次对话），回退到全量估算。
-    """
     last_idx = -1
     last_usage: dict[str, object] = {}
     for i in range(len(messages) - 1, -1, -1):
@@ -448,7 +417,6 @@ def estimate_text_tokens(text: str) -> int:
 
 
 def build_message_groups(messages: list[MessageBase]) -> list[MessageGroup]:
-    """按 tool_use/tool_result 完整性构造不重叠消息组。"""
     result_indexes: dict[str, list[int]] = {}
     orphan_indexes: set[int] = set()
     call_indexes: dict[str, int] = {}
@@ -540,7 +508,6 @@ async def apply_cached_microcompact(
     messages: list[MessageBase],
     deps: CompactDeps,
 ) -> list[MessageBase]:
-    """为未来 cache editing 保留的 no-op 接口。"""
     _ = deps
     return messages
 
@@ -549,7 +516,6 @@ async def apply_fast_compact(
     messages: list[MessageBase],
     deps: CompactDeps,
 ) -> FastCompactResult:
-    """快速压缩当前未启用；保留 no-op 扩展点且不读写 summary.md。"""
     _ = deps
     return FastCompactResult(messages=messages, attempted=False, effective=False)
 
@@ -708,7 +674,6 @@ async def _build_auto_record(
     *,
     force: bool,
 ) -> CompactRecordMessage | None:
-    """手动 /compact 使用的原地压缩，生成 CompactRecordMessage。"""
     if deps.summarize is None:
         return None
     groups = build_message_groups(projected)

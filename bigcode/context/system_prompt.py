@@ -1,4 +1,3 @@
-"""在会话创建时生成一次固定的 system prompt，并构建首条环境上下文。"""
 from __future__ import annotations
 
 import datetime as dt
@@ -13,7 +12,6 @@ INCLUDE_PREFIX = "@include "
 
 @dataclass(frozen=True)
 class PromptSection:
-    """一段 system prompt 内容，priority 决定渲染顺序。"""
 
     name: str
     priority: int
@@ -21,7 +19,6 @@ class PromptSection:
 
 
 class PromptBuilder:
-    """按 priority 拼接 prompt 段落。"""
 
     def __init__(self) -> None:
         self._sections: list[PromptSection] = []
@@ -37,17 +34,12 @@ class PromptBuilder:
 
 @dataclass
 class SystemPromptParts:
-    """system prompt 的分段表示。
-
-    static 是固定规则，dynamic 是当前环境信息，instructions 是从项目说明文件读取的内容。
-    """
     static: str
     dynamic: str
     instructions: str = ""
     memory: str = ""
 
     def render(self) -> str:
-        """把 static、dynamic、instructions 三段拼成最终 system prompt 字符串。"""
         parts = [self.static.strip(), self.dynamic.strip()]
         if self.instructions.strip():
             parts.append(
@@ -168,7 +160,6 @@ def build_system_prompt(
     permission_mode: str = "default",
     memory_content: str = "",
 ) -> SystemPromptParts:
-    """生成会话级 prompt；调用方负责持久化并永久复用结果。"""
     builder = PromptBuilder()
     for section in (
         IDENTITY_SECTION,
@@ -181,7 +172,6 @@ def build_system_prompt(
     ):
         builder.add(section)
 
-    # 简略环境放在 system prompt 尾部；完整环境作为首条 meta user 消息注入。
     dynamic_lines = [
         "# Environment",
         f"Working directory: {cwd}",
@@ -209,7 +199,6 @@ def build_environment_context(
     model_ref: str | None = None,
     capabilities: list[str] | None = None,
 ) -> str:
-    """构建首条模型可见环境消息，只包含启动时必要的运行事实。"""
     _ = registry, capabilities
     repo_root = getattr(config, "repo_root", None)
     is_git_repo = bool(repo_root and (Path(repo_root) / ".git").exists())
@@ -230,7 +219,6 @@ def build_environment_context(
 
 
 def _read_instructions(paths: list[Path], max_chars: int = 40000) -> str:
-    """按顺序读取存在的说明文件，并限制总字符数。"""
     chunks = []
     remaining = max_chars
     for path in paths:
@@ -247,7 +235,6 @@ def _read_instructions(paths: list[Path], max_chars: int = 40000) -> str:
 
 
 def _project_root_for_instruction(path: Path) -> Path:
-    """Find the project boundary used for @include safety checks."""
     resolved = path.resolve(strict=False)
     for candidate in [resolved.parent, *resolved.parents]:
         if (candidate / ".git").exists() or (candidate / ".bigcode").exists():

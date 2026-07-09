@@ -32,7 +32,6 @@ class TaskUpdateInput(BaseModel):
     add_blocked_by: list[str] | None = Field(default=None, alias="addBlockedBy")
     deleted: bool = False
 
-    # Compatibility with the old team-only task tool.
     title: str | None = None
     assignee: str | None = None
 

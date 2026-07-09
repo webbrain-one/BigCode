@@ -1,4 +1,3 @@
-"""权限系统的数据模型、类型别名和常量。零内部依赖。"""
 from __future__ import annotations
 
 import re
@@ -8,9 +7,6 @@ from typing import Literal
 
 from pydantic import BaseModel
 
-# ---------------------------------------------------------------------------
-# Types
-# ---------------------------------------------------------------------------
 
 PermissionMode = Literal[
     "default", "acceptEdits", "plan", "bypassPermissions", "dontAsk", "auto"
@@ -19,10 +15,6 @@ PermissionMode = Literal[
 
 @dataclass
 class PermissionRule:
-    """一条权限规则。
-
-    pattern 为空表示整工具规则；pattern 非空表示内容级规则。
-    """
 
     tool_name: str
     behavior: Literal["allow", "deny", "ask"]
@@ -33,7 +25,6 @@ class PermissionRule:
 
 @dataclass
 class ToolPermissionContext:
-    """当前会话的权限模式和显式 allow/deny/ask 规则。"""
 
     mode: PermissionMode = "default"
     always_allow: list[PermissionRule] = field(default_factory=list)
@@ -44,7 +35,6 @@ class ToolPermissionContext:
 
 @dataclass(frozen=True)
 class PermissionTarget:
-    """从具体工具输入中抽象出的权限判断对象。"""
 
     tool_name: str
     category: str
@@ -54,9 +44,6 @@ class PermissionTarget:
     raw: BaseModel | None = None
 
 
-# ---------------------------------------------------------------------------
-# Safety / classification constants
-# ---------------------------------------------------------------------------
 
 SENSITIVE_NAMES: set[str] = {
     ".env",

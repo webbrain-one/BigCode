@@ -1,7 +1,3 @@
-"""文件 glob 查找工具。
-
-学习思路：它在工作区内按通配符找文件，适合先快速定位候选文件。
-"""
 from __future__ import annotations
 
 from pydantic import BaseModel
@@ -21,10 +17,6 @@ class GlobInput(BaseModel):
 
 
 class GlobTool(BaseTool[GlobInput, dict]):
-    """一个可被模型调用的工具类。
-
-    ToolRunner 会先校验 input_model 和权限，再调用这个类的 call() 方法执行真正逻辑。
-    """
     name = "Glob"
     description = (
         "Find workspace files by glob pattern. Use this to discover filenames or narrow candidate paths before "
@@ -72,10 +64,6 @@ class GlobTool(BaseTool[GlobInput, dict]):
         return PermissionDecision("ask", message="Read permission required.", updated_input=input)
 
     async def call(self, input: GlobInput, ctx: ToolExecutionContext, on_progress=None) -> ToolResult[dict]:
-        """工具执行入口。
-
-        input 是已经通过 Pydantic 校验的参数，ctx 提供 cwd、权限、会话状态等运行环境。
-        """
         base = resolve_path(input.path or ".", ctx.cwd, ctx.workspace_roots, must_exist=True).resolved
         if not base.is_dir():
             raise RuntimeError("Glob path must be a directory.")
@@ -84,7 +72,6 @@ class GlobTool(BaseTool[GlobInput, dict]):
 
 
 def _inside(path, root) -> bool:
-    """判断 path 是否在 root 目录下。"""
     try:
         path.relative_to(root)
         return True
