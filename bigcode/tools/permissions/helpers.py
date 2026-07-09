@@ -19,4 +19,6 @@ def allow_with_mode_policy(
     decision = check_mode_policy_for_target(target, ctx, tool)
     if decision:
         return decision
+    if ctx.permission_context.mode == "plan" and target.category not in {"state", "skill"}:
+        return PermissionDecision("passthrough", updated_input=input)
     return PermissionDecision("allow", message=message, updated_input=input)

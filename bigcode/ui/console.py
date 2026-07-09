@@ -5,11 +5,13 @@ from typing import Any
 
 try:
     from rich.console import Console
+    from rich.markdown import Markdown
     from rich.panel import Panel
     from rich.rule import Rule
     from rich.text import Text
 except ImportError:
     Console = None  # type: ignore[assignment]
+    Markdown = None  # type: ignore[assignment]
     Panel = None  # type: ignore[assignment]
     Rule = None  # type: ignore[assignment]
     Text = None  # type: ignore[assignment]
@@ -96,3 +98,17 @@ class BigCodeTUI:
         """输出 /status 使用的键值列表。"""
         for key, value in rows.items():
             self.print(f"{key}: {value}")
+
+    def plan_approval(self, plan_file: str, plan: str) -> None:
+        """Render a complete plan before asking for approval."""
+        if not self.enabled:
+            return
+        if self.console is not None and Panel is not None and Markdown is not None and Rule is not None:
+            self.console.print(Panel(str(plan_file), title="Plan Approval", border_style="cyan"))
+            self.console.print(Markdown(plan))
+            self.console.print(Rule("Approve plan", style="dim"))
+            return
+        self.print("\n--- Plan Approval Request ---")
+        self.print(f"Plan file: {plan_file}")
+        self.print(plan)
+        self.print("--- End Plan ---")

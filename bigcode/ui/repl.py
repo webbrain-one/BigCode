@@ -11,7 +11,7 @@ from bigcode.commands import CommandContext, CommandRegistry, parse_command
 from bigcode.commands.handlers import register_all_commands, register_skill_commands
 
 from .console import BigCodeTUI
-from .prompt import BigCodePromptUI, read_yes_no_plain
+from .prompt import BigCodePromptUI, read_line_plain, read_yes_no_plain
 from .renderer import BigCodeStreamRenderer
 
 _LEAD_MAILBOX_POLL_INTERVAL = 0.5
@@ -44,6 +44,7 @@ class BigCodeRepl:
         if not self.session.model_ref:
             self.ui.warning("No model configured. Add .bigcode/models.json with default_model before asking model-backed questions.")
         self.session.approval_callback = self.approve_tool_action
+        self.session.plan_approval_callback = self.approve_plan_action
         self.session.terminal_interaction_callback = self.run_terminal_interaction
         try:
             if not sys.stdin.isatty():
@@ -52,6 +53,7 @@ class BigCodeRepl:
             await self._run_tty_loop()
         finally:
             self.session.approval_callback = None
+            self.session.plan_approval_callback = None
             self.session.terminal_interaction_callback = None
             shutdown = getattr(self.session, "shutdown", None)
             if shutdown is not None:
@@ -171,6 +173,27 @@ class BigCodeRepl:
         if self._renderer:
             self._renderer._clear_status()
         return await self.run_terminal_interaction(lambda: read_yes_no_plain(f"{line} [y/N] "))
+
+    async def approve_plan_action(self, plan: str, plan_file: str) -> dict[str, object]:
+        """Show a complete plan and collect approval plus optional rejection feedback."""
+        if self._renderer:
+            self._renderer._clear_status()
+        return await self.run_terminal_interaction(lambda: self._read_plan_approval(plan, plan_file))
+
+    def _read_plan_approval(self, plan: str, plan_file: str) -> dict[str, object]:
+        render_plan = getattr(self.ui, "plan_approval", None)
+        if callable(render_plan):
+            render_plan(plan_file, plan)
+        else:
+            self.ui.print("\n--- Plan Approval Request ---")
+            self.ui.print(f"Plan file: {plan_file}")
+            self.ui.print(plan)
+            self.ui.print("--- End Plan ---")
+        approved = read_yes_no_plain("Approve this plan? [y/N] ")
+        feedback = ""
+        if not approved:
+            feedback = read_line_plain("Feedback for the plan (optional): ")
+        return {"approved": approved, "feedback": feedback}
 
     async def run_terminal_interaction(self, callback: Any) -> Any:
         """Run a blocking terminal interaction while the escape watcher is paused."""

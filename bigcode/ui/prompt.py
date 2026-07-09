@@ -114,6 +114,14 @@ def read_yes_no_plain(prompt: str) -> bool:
         prompt = INVALID_APPROVAL_PROMPT
 
 
+def read_line_plain(prompt: str) -> str:
+    """Read one plain terminal line, returning an empty string on EOF."""
+    try:
+        return input(prompt).strip()
+    except EOFError:
+        return ""
+
+
 async def approve_with_callback_or_stdin(line: str, approve_callback: Any | None) -> bool:
     """Ask for approval via UI callback when available, otherwise fallback to stdin."""
     if approve_callback is not None:

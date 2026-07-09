@@ -69,8 +69,12 @@ TEAMMATE_ADDENDUM = (
     "Just writing a response in text is not visible to others\n"
     "on your team - you MUST use the SendMessage tool.\n"
     "The user interacts primarily with the team lead.\n"
-    "Your work is coordinated through the task system\n"
-    "and teammate messaging.\n\n"
+    "Your work is coordinated through the shared TaskList\n"
+    "and teammate messaging. Start work with TaskUpdate(status=\"in_progress\") so the task is claimed for you, "
+    "use TaskUpdate(status=\"completed\") when verified, "
+    "and call TaskList after completing a task to find the next available item. "
+    "Use SendMessage for discussion, blockers, and final integration details; "
+    "do not use structured JSON messages as the primary status mechanism.\n\n"
     "You are working in an isolated Git worktree. "
     "Your current working directory and assigned worktree path are authoritative. "
     "All file paths you use MUST be relative to your current working directory. "
@@ -311,7 +315,7 @@ class AgentTool(BaseTool[AgentToolInput, dict]):
                 source="builtin",
             )
 
-        wt_name = f"team-{input.team_name}/{teammate_name}"
+        wt_name = f"team-{team.name}/{teammate_name}"
         try:
             wt = await worktree_manager.create(wt_name, "HEAD")
         except Exception as e:
@@ -328,7 +332,7 @@ class AgentTool(BaseTool[AgentToolInput, dict]):
         teammate_registry = build_teammate_tools(
             parent_registry=full_registry,
             team_manager=team_manager,
-            team_name=input.team_name,
+            team_name=team.name,
             agent_id=agent_id,
             agent_name=teammate_name,
             backend_type=backend.value,
@@ -348,7 +352,7 @@ class AgentTool(BaseTool[AgentToolInput, dict]):
             backend_type=backend.value,
             is_active=True,
         )
-        team_manager.register_member(input.team_name, member)
+        team_manager.register_member(team.name, member)
 
         if backend in (BackendType.TMUX, BackendType.ITERM2):
             return self._spawn_pane_teammate(input, team, member, backend, wt, agent_id, teammate_name, ctx)
@@ -358,7 +362,7 @@ class AgentTool(BaseTool[AgentToolInput, dict]):
         from bigcode.context.messages import SystemPromptMessage, UserMessage
         import threading
 
-        mailbox = team_manager.get_mailbox(input.team_name)
+        mailbox = team_manager.get_mailbox(team.name)
         mailbox_dir = str(mailbox._base_dir) if mailbox else ""
 
         child_config = replace(
@@ -404,8 +408,8 @@ class AgentTool(BaseTool[AgentToolInput, dict]):
         )
         child.worktree_manager = worktree_manager
         child.set_effective_cwd(Path(wt.path), include_workspace_root=True, save_snapshot=False)
-        child.task_list_id = f"team:{input.team_name}"
-        child.team_name = input.team_name
+        child.task_list_id = team.name
+        child.team_name = team.name
         child.teammate_name = teammate_name
         child.team_role = "teammate"
         child._save_snapshot()
@@ -415,7 +419,7 @@ class AgentTool(BaseTool[AgentToolInput, dict]):
         handle = spawn_inprocess_teammate(
             agent=child,
             prompt=self._build_teammate_prompt(session, wt.path, input.prompt),
-            team_name=input.team_name,
+            team_name=team.name,
             teammate_name=teammate_name,
             agent_id=agent_id,
             mailbox=mailbox,
@@ -428,7 +432,8 @@ class AgentTool(BaseTool[AgentToolInput, dict]):
         return ToolResult(
             {
                 "status": "teammate_started",
-                "team_name": input.team_name,
+                "team_name": team.name,
+                "task_list_id": team.name,
                 "agent_id": agent_id,
                 "agent_type": definition.agent_type,
                 "backend": backend.value,
@@ -450,7 +455,7 @@ class AgentTool(BaseTool[AgentToolInput, dict]):
         session = ctx.agent_session
         assert session is not None
 
-        mailbox = session.team_manager.get_mailbox(p.team_name)
+        mailbox = session.team_manager.get_mailbox(team.name)
         mailbox_dir = str(mailbox._base_dir) if mailbox else ""
         prompt_file = self._write_teammate_prompt_file(session, agent_id, wt.path, p.prompt)
         transcript_path = session.config.project_state_dir / "transcripts" / f"{agent_id}.jsonl"
@@ -462,7 +467,7 @@ class AgentTool(BaseTool[AgentToolInput, dict]):
             if backend == BackendType.TMUX:
                 from bigcode.teams.spawn_tmux import spawn_tmux_teammate
                 pane_info = spawn_tmux_teammate(
-                    team_name=p.team_name,
+                    team_name=team.name,
                     teammate_name=teammate_name,
                     agent_id=agent_id,
                     worktree_path=wt.path,
@@ -474,6 +479,7 @@ class AgentTool(BaseTool[AgentToolInput, dict]):
                     transcript_path=str(transcript_path),
                     repo_root=str(session.config.repo_root),
                     project_state_dir=str(session.config.project_state_dir),
+                    task_list_id=team.name,
                     permission_mode=permission_mode,
                     max_turns=max_turns,
                 )
@@ -481,7 +487,7 @@ class AgentTool(BaseTool[AgentToolInput, dict]):
             elif backend == BackendType.ITERM2:
                 from bigcode.teams.spawn_iterm2 import spawn_iterm2_teammate
                 pane_info = spawn_iterm2_teammate(
-                    team_name=p.team_name,
+                    team_name=team.name,
                     teammate_name=teammate_name,
                     agent_id=agent_id,
                     worktree_path=wt.path,
@@ -493,6 +499,7 @@ class AgentTool(BaseTool[AgentToolInput, dict]):
                     transcript_path=str(transcript_path),
                     repo_root=str(session.config.repo_root),
                     project_state_dir=str(session.config.project_state_dir),
+                    task_list_id=team.name,
                     permission_mode=permission_mode,
                     max_turns=max_turns,
                 )
@@ -503,7 +510,8 @@ class AgentTool(BaseTool[AgentToolInput, dict]):
         return ToolResult(
             {
                 "status": "teammate_started",
-                "team_name": p.team_name,
+                "team_name": team.name,
+                "task_list_id": team.name,
                 "agent_id": agent_id,
                 "agent_type": p.subagent_type or "",
                 "backend": backend.value,

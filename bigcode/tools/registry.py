@@ -194,6 +194,10 @@ def build_default_registry() -> ToolRegistry:
     from .agent_tool import AgentTool
     from .team_create import TeamCreateTool
     from .team_delete import TeamDeleteTool
+    from .task_create import TaskCreateTool
+    from .task_get import TaskGetTool
+    from .task_list import TaskListTool
+    from .task_update import TaskUpdateTool
     from .enter_worktree import EnterWorktreeTool
     from .exit_worktree import ExitWorktreeTool
     from .tool_search.Tool_Search import ToolSearchTool
@@ -213,6 +217,10 @@ def build_default_registry() -> ToolRegistry:
         GrepTool(),
         BashTool(),
         AgentTool(),
+        TaskCreateTool(),
+        TaskGetTool(),
+        TaskUpdateTool(),
+        TaskListTool(),
         TeamCreateTool(),
         TeamDeleteTool(),
         ToolSearchTool(),

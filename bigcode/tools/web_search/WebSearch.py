@@ -7,7 +7,7 @@ from __future__ import annotations
 from pydantic import BaseModel
 
 from bigcode.tools.base import BaseTool, PermissionDecision, ToolExecutionContext, ToolResult, ValidationResult
-from bigcode.tools.permissions import build_permission_target, check_content_policy
+from bigcode.tools.permissions import build_permission_target, check_content_policy, check_mode_policy_for_target
 
 
 class WebSearchInput(BaseModel):
@@ -52,6 +52,11 @@ class WebSearchTool(BaseTool[WebSearchInput, dict]):
         decision = check_content_policy(target, ctx)
         if decision:
             return decision
+        decision = check_mode_policy_for_target(target, ctx, self)
+        if decision:
+            return decision
+        if ctx.permission_context.mode == "plan":
+            return PermissionDecision("passthrough", updated_input=input)
         # Placeholder WebSearch should fail immediately like a backend connection error.
         # It should not ask the user for network approval because no real network call will occur.
         return PermissionDecision("allow", message="Placeholder WebSearch allowed to fail fast.", updated_input=input)

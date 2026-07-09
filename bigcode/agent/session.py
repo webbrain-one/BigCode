@@ -54,6 +54,7 @@ from bigcode.skills.directory import register_skill_tools
 from bigcode.skills.parser import substitute_arguments
 from bigcode.subagents import AgentDef, AgentLoader, RunningSubagent, TaskManager, resolve_agent_tools, build_teammate_tools, format_task_notification
 from bigcode.subagents.task_manager import RUNNING_SUBAGENT_DONE
+from bigcode.tasks import TaskStore, get_task_list_id, sanitize_task_list_id
 from bigcode.tools.artifacts import ArtifactStore
 from bigcode.tools import ToolExecutionContext, ToolRegistry, ToolRunner, ToolRunResult, ToolUse, build_default_registry
 from bigcode.tools.mcp import register_mcp_tools_from_capabilities
@@ -114,7 +115,8 @@ class AgentSession:
             cleanup_old_sessions(config.project_state_dir)
         snapshot = load_session_snapshot(config.project_state_dir, session_id) if session_id and persist_snapshot else None
         self.session_id = session_id or next_session_id(config.project_state_dir)
-        self.task_list_id = (snapshot.task_list_id if snapshot else None) or config.task_default_list_id or self.session_id
+        env_task_list_id = os.environ.get("BIGCODE_TASK_LIST_ID", "").strip()
+        self.task_list_id = (snapshot.task_list_id if snapshot else None) or env_task_list_id or config.task_default_list_id or self.session_id
         self.model_ref = model_ref or (snapshot.model if snapshot else None) or config.default_model_ref
 
         # 权限上下文会在 Plan Mode、resume 等流程中被修改，所以这里必须复制一份，
@@ -163,6 +165,9 @@ class AgentSession:
         self.abort_event = abort_event or threading.Event()
         self.plan_state = PlanModeState()
         self.plan_store = PlanStore(config.plan_default_dir)
+        if snapshot and snapshot.plan_state:
+            self.plan_state.apply_snapshot(snapshot.plan_state)
+        self._repair_plan_state_after_restore()
         self.task_manager = TaskManager()
         self.team_manager = TeamManager(
             project_state_dir=config.project_state_dir,
@@ -184,6 +189,7 @@ class AgentSession:
         )
         self.non_interactive = non_interactive
         self.approval_callback: Any | None = None
+        self.plan_approval_callback: Any | None = None
         self.terminal_interaction_callback: Any | None = None
         self.approval_cache: dict[str, bool] = {}
         self.hook_engine = HookEngine(list(config.hooks))
@@ -215,6 +221,8 @@ class AgentSession:
                 self.team_name = env_team_name
                 self.teammate_name = env_teammate_name or None
                 self.team_role = os.environ.get("BIGCODE_TEAM_ROLE", "").strip() or "teammate"
+                if not env_task_list_id and not (snapshot and snapshot.task_list_id):
+                    self.task_list_id = sanitize_task_list_id(env_team_name)
         if self.team_name:
             pass
         if teammate_permission_mode in {"default", "acceptEdits", "plan", "bypassPermissions", "dontAsk", "auto"}:
@@ -358,6 +366,7 @@ class AgentSession:
             project_state_dir=self.config.project_state_dir,
             tool_registry=self.registry,
             approval_callback=self.approval_callback,
+            plan_approval_callback=self.plan_approval_callback,
             terminal_interaction_callback=self.terminal_interaction_callback,
             approval_cache=self.approval_cache,
             sandbox_config=self.sandbox_config,
@@ -424,6 +433,9 @@ class AgentSession:
             )
         if "read_file_state_snapshot" in seen:
             self.read_file_state = ReadFileState.from_snapshot(state.read_file_snapshots)
+        if "plan_state_set" in seen:
+            self.plan_state.apply_snapshot(state.plan_state)
+        self._repair_plan_state_after_restore()
         if "compact_state_set" in seen:
             self.compact_state = ContextCompactState(
                 turn_index=state.compact_turn_index,
@@ -435,7 +447,20 @@ class AgentSession:
             self.team_name = state.team_name
             self.teammate_name = state.teammate_name
             self.team_role = state.team_role
-        self._refresh_runtime_and_sandbox()
+
+    def _repair_plan_state_after_restore(self) -> None:
+        if self.permission_context.mode == "plan":
+            self.plan_state.active = True
+            if not self.plan_state.pre_plan_permission_mode or self.plan_state.pre_plan_permission_mode == "plan":
+                self.plan_state.pre_plan_permission_mode = "default"
+            if not self.plan_state.plan_file:
+                path = self.plan_store.get_path(self.session_id)
+                self.plan_state.plan_file = str(path)
+                self.plan_state.plan_slug = path.stem
+            elif not self.plan_state.plan_slug:
+                self.plan_state.plan_slug = Path(self.plan_state.plan_file).stem
+        elif self.plan_state.active:
+            self.plan_state.active = False
 
     def set_effective_cwd(
         self,
@@ -501,6 +526,15 @@ class AgentSession:
         """Release external resources and mark unfinished background work as cancelled."""
         await self._run_hook_event(LifecycleEvent.SESSION_END.value)
         await self._run_hook_event(LifecycleEvent.SHUTDOWN.value)
+        if self.team_role == "teammate" and self.teammate_name:
+            try:
+                TaskStore(self.config.project_state_dir).unassign_owner_tasks(
+                    get_task_list_id(self),
+                    [self.teammate_name],
+                    "teammate shutdown",
+                )
+            except Exception:
+                pass
         if self._mcp_discovery_task is not None:
             task = self._mcp_discovery_task
             self._mcp_discovery_task = None
@@ -1319,10 +1353,22 @@ class AgentSession:
             is_main_thread=self.is_main_thread,
             protocol=self.model.protocol,
             project_state_dir=str(self.config.project_state_dir),
+            task_list_id=self.task_list_id,
+            messages=list(self.messages),
+            include_empty_singleton_attachments=True,
         )
 
     def _should_append_dynamic_attachment(self, attachment: Any) -> bool:
-        if str(getattr(attachment, "text", "")).strip():
+        text = str(getattr(attachment, "text", "")).strip()
+        key = (getattr(attachment, "type", ""), getattr(attachment, "source", ""))
+        if text:
+            if key[0] in {"active_skills", "team_workflow", "plan_mode", "plan_mode_exit", "capability_index", "task_reminder"}:
+                for message in reversed(self.messages):
+                    if not isinstance(message, AttachmentMessage):
+                        continue
+                    if (message.attachment.type, message.attachment.source) != key:
+                        continue
+                    return message.attachment.text.strip() != text
             return True
         key = (getattr(attachment, "type", ""), getattr(attachment, "source", ""))
         for message in reversed(self.messages):
@@ -1481,6 +1527,7 @@ class AgentSession:
             "team_name": self.team_name,
             "teammate_name": self.teammate_name,
             "team_role": self.team_role,
+            "plan_state": self.plan_state.to_snapshot(),
         }
 
     def _append_session_state_metadata(self) -> None:
@@ -1521,6 +1568,7 @@ class AgentSession:
                 team_name=self.team_name,
                 teammate_name=self.teammate_name,
                 team_role=self.team_role,
+                plan_state=self.plan_state.to_snapshot(),
             ),
         )
 

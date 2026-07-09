@@ -9,19 +9,22 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from bigcode.config.models import CompactConfig
+from bigcode.tasks import TaskStore
+from bigcode.tasks.store import task_to_public_dict
+from bigcode.tools.task_common import TASK_TOOL_NAMES
 
 from .attachments import Attachment
 from .compact import CompactDeps, ContextCompactResult, ContextCompactState, apply_context_compact
-from .messages import ApiMessage, AttachmentMessage, MessageBase
+from .messages import ApiMessage, AssistantMessage, AttachmentMessage, MessageBase, ToolUseBlock, UserMessage
 from .normalizer import normalize_messages_for_api
 
 
 _PLAN_MODE_FULL_REMINDER = """\
-Plan mode is active. The user indicated that they do not want broad implementation yet. Prefer read-only exploration and planning. Do not proactively edit non-plan workspace files.
+Plan mode is active. The user indicated that they do not want implementation yet. You MUST NOT make edits except to the plan file below, run non-read-only commands, change configuration, make commits, call network tools, or otherwise change system state unless the user explicitly approves that tool call.
 
 ## Plan File Info:
 {plan_file_info}
-Build your plan incrementally by writing to or editing this file with the normal Write/Edit tools. Writes to this exact plan file are automatically allowed in Plan Mode. Other writes, commands, network calls, and agent actions use normal permission prompts; if you truly need a small supporting change during planning, request the tool call and the user can approve it.
+Build your plan incrementally by writing to or editing this file with the normal Write/Edit tools. Writes to this exact plan file are automatically allowed in Plan Mode. Other writes, mutating commands, network calls, and agent actions use normal permission prompts.
 
 ## Plan Workflow
 
@@ -45,14 +48,32 @@ Goal: Ensure the plan aligns with the user's intent.
 Goal: Write the final plan to the plan file.
 - Include the recommended approach only.
 - Include important interface/type/API changes.
-- Include verification steps and assumptions."""
+- Include verification steps and assumptions.
+
+### Phase 5: Ask or Exit
+End the planning turn only by using AskUserQuestion for unresolved requirements/approach decisions, or ExitPlanMode for plan approval. Do not ask for plan approval in plain text. Do not use AskUserQuestion to ask whether the plan is approved; ExitPlanMode is the approval request."""
 
 _PLAN_MODE_SPARSE_REMINDER = (
-    "Plan mode still active. Plan file: {plan_path}. Prefer read-only planning; write the plan with Write/Edit. "
-    "Writes to the plan file are auto-allowed, other non-read actions use normal permission prompts."
+    "Plan mode still active. Read-only except the plan file ({plan_path}). "
+    "End with AskUserQuestion for clarifications or ExitPlanMode for plan approval; never ask for plan approval via text or AskUserQuestion."
 )
 
+_PLAN_MODE_REENTRY_REMINDER = """\
+## Re-entering Plan Mode
+You previously exited Plan Mode in this session and are now returning. Your existing plan file is:
+{plan_path}
+
+Before starting any new planning work:
+1. Read the existing plan file and understand the previous plan.
+2. Compare the user's current request with that plan.
+3. If this is a different task, overwrite the existing plan and start fresh.
+4. If this is the same task continuing or being refined, edit the existing plan and remove stale details.
+5. Always edit the plan file before calling ExitPlanMode again.
+
+Treat this as a fresh planning session after that assessment. Do not assume the old plan still applies until you have checked it."""
+
 _PLAN_REMINDER_INTERVAL = 5
+_TASK_REMINDER_RECENT_ASSISTANT_TURNS = 4
 
 
 @dataclass
@@ -82,6 +103,9 @@ class ContextBuildDeps:
     is_main_thread: bool = True
     protocol: str = "anthropic"
     project_state_dir: str = ""
+    task_list_id: str = ""
+    messages: list[MessageBase] = field(default_factory=list)
+    include_empty_singleton_attachments: bool = False
 
 
 @dataclass
@@ -131,8 +155,15 @@ async def build_context_for_api(messages: list[MessageBase], deps: ContextBuildD
 def build_dynamic_attachments(deps: ContextBuildDeps) -> list[Attachment]:
     attachments: list[Attachment] = []
     attachments.extend(_plan_mode_attachments(deps))
-    attachments.append(_active_skills_attachment(deps))
-    attachments.append(_team_workflow_attachment(deps))
+    active_skills = _active_skills_attachment(deps)
+    if active_skills.text.strip() or deps.include_empty_singleton_attachments:
+        attachments.append(active_skills)
+    team_workflow = _team_workflow_attachment(deps)
+    if team_workflow.text.strip() or deps.include_empty_singleton_attachments:
+        attachments.append(team_workflow)
+    task_reminder = _task_reminder_attachment(deps)
+    if task_reminder:
+        attachments.append(task_reminder)
     capability_attachment = _capability_index_attachment(deps)
     if capability_attachment:
         attachments.append(capability_attachment)
@@ -150,6 +181,7 @@ _SINGLETON_ATTACHMENT_TYPES = {
     "plan_mode",
     "plan_mode_exit",
     "capability_index",
+    "task_reminder",
 }
 
 
@@ -186,6 +218,11 @@ def _team_workflow_attachment(deps: ContextBuildDeps) -> Attachment:
     text = (
         "<team-workflow>\n"
         f"You are the lead of AgentTeam '{deps.team_name}'.\n"
+        "Team coordination happens through the shared TaskList.\n"
+        "Create shared work with TaskCreate and inspect work with TaskList/TaskGet.\n"
+        "As lead, use TaskUpdate(owner=...) to assign or reassign work. Teammates claim work by calling TaskUpdate(status=\"in_progress\") or through idle auto-claim.\n"
+        "Use TaskUpdate status for progress; do not use structured JSON status messages as the task state source of truth.\n"
+        "Use SendMessage for discussion, questions, blockers, and final integration details.\n"
         "Spawn teammates with Agent using both team_name and name.\n"
         "Agent without team_name is a one-shot subAgent, not a teammate.\n"
         "Coordinate teammates with SendMessage and <team-notification> reminders.\n"
@@ -215,6 +252,67 @@ def _team_workflow_attachment(deps: ContextBuildDeps) -> Attachment:
     return Attachment(type="team_workflow", text=text, source="TeamWorkflow", metadata={"active": True})
 
 
+def _task_reminder_attachment(deps: ContextBuildDeps) -> Attachment | None:
+    if deps.permission_mode == "plan" or getattr(deps.plan_mode_state, "active", False):
+        return None
+    if not (TASK_TOOL_NAMES & set(deps.tool_names)):
+        return None
+    if not deps.project_state_dir or not deps.task_list_id:
+        return None
+    if _recent_task_tool_use(deps.messages):
+        return None
+    try:
+        store = TaskStore(deps.project_state_dir)
+        tasks = store.list_tasks(deps.task_list_id)
+    except Exception:
+        return None
+
+    lines = [
+        "Task management reminder:",
+        "- For complex multi-step work, multi-file changes, or explicit task-tracking requests, use TaskCreate/TaskUpdate/TaskList/TaskGet.",
+        "- For simple one-step work or pure Q&A, ignore this reminder.",
+        "- Mark tasks completed immediately after the work is genuinely complete and verified.",
+        "- After completing a task, call TaskList to check for remaining available work.",
+        "- Do not mention this reminder to the user.",
+        "",
+        f"Current task list: {deps.task_list_id}",
+    ]
+    if tasks:
+        all_tasks = {task.id: task for task in tasks}
+        lines.append("Current tasks:")
+        for task in tasks[:40]:
+            public = task_to_public_dict(task, all_tasks)
+            owner = public.get("owner") or "unassigned"
+            blockers = public.get("unresolved_blocked_by") or []
+            suffix = f" owner={owner}"
+            if blockers:
+                suffix += f" blocked_by={','.join(blockers)}"
+            lines.append(f"- #{task.id} [{task.status}] {task.subject}{suffix}")
+        if len(tasks) > 40:
+            lines.append(f"- ... {len(tasks) - 40} more task(s)")
+    else:
+        lines.append("Current task list is empty.")
+    return Attachment(
+        type="task_reminder",
+        text="\n".join(lines),
+        source="TaskReminder",
+        metadata={"task_list_id": deps.task_list_id, "task_count": len(tasks)},
+    )
+
+
+def _recent_task_tool_use(messages: list[MessageBase]) -> bool:
+    seen_assistant_turns = 0
+    for message in reversed(messages):
+        if not isinstance(message, AssistantMessage):
+            continue
+        seen_assistant_turns += 1
+        if any(isinstance(block, ToolUseBlock) and block.name in TASK_TOOL_NAMES for block in message.content):
+            return True
+        if seen_assistant_turns >= _TASK_REMINDER_RECENT_ASSISTANT_TURNS:
+            return False
+    return False
+
+
 def _plan_mode_attachments(deps: ContextBuildDeps) -> list[Attachment]:
     state = deps.plan_mode_state
     if not state:
@@ -222,12 +320,17 @@ def _plan_mode_attachments(deps: ContextBuildDeps) -> list[Attachment]:
     attachments: list[Attachment] = []
     if getattr(state, "active", False):
         plan_file = getattr(state, "plan_file", None)
-        if plan_file:
-            iteration = int(deps.compact_state.step_index + 1 or deps.compact_state.turn_index or 1)
-            reminder = build_plan_mode_reminder(str(plan_file), _plan_file_exists(state), iteration)
-        else:
-            reminder = "Plan mode is active. Prefer read-only planning; non-read actions use normal permission prompts."
-        attachments.append(Attachment(type="plan_mode", text=reminder, source="PlanModeContext"))
+        if _should_attach_plan_mode_reminder(deps.messages):
+            if plan_file:
+                if getattr(state, "needs_reentry_attachment", False):
+                    reminder = build_reentry_plan_mode_reminder(str(plan_file))
+                    state.needs_reentry_attachment = False
+                else:
+                    reminder_index = _plan_mode_attachment_count_since_exit(deps.messages) + 1
+                    reminder = build_plan_mode_reminder(str(plan_file), _plan_file_exists(state), reminder_index)
+            else:
+                reminder = "Plan mode is active. Read-only except the plan file; non-read actions use normal permission prompts."
+            attachments.append(Attachment(type="plan_mode", text=reminder, source="PlanModeContext"))
     if getattr(state, "needs_exit_attachment", False):
         approved = getattr(state, "approved_plan", "") or ""
         attachments.append(
@@ -257,11 +360,37 @@ def build_plan_mode_reminder(plan_path: str, plan_exists: bool, iteration: int) 
     if iteration == 1:
         return _PLAN_MODE_FULL_REMINDER.format(plan_file_info=plan_file_info)
 
-    attachment_index = (iteration - 1) // _PLAN_REMINDER_INTERVAL
-    if attachment_index % _PLAN_REMINDER_INTERVAL == 0:
+    if (iteration - 1) % _PLAN_REMINDER_INTERVAL == 0:
         return _PLAN_MODE_FULL_REMINDER.format(plan_file_info=plan_file_info)
 
     return _PLAN_MODE_SPARSE_REMINDER.format(plan_path=plan_path)
+
+
+def build_reentry_plan_mode_reminder(plan_path: str) -> str:
+    return _PLAN_MODE_REENTRY_REMINDER.format(plan_path=plan_path)
+
+
+def _should_attach_plan_mode_reminder(messages: list[MessageBase]) -> bool:
+    latest_user_index = -1
+    latest_plan_index = -1
+    for idx, message in enumerate(messages):
+        if isinstance(message, UserMessage) and not message.is_meta:
+            latest_user_index = idx
+        if isinstance(message, AttachmentMessage) and message.attachment.type == "plan_mode":
+            latest_plan_index = idx
+    return latest_plan_index <= latest_user_index
+
+
+def _plan_mode_attachment_count_since_exit(messages: list[MessageBase]) -> int:
+    count = 0
+    for message in reversed(messages):
+        if not isinstance(message, AttachmentMessage):
+            continue
+        if message.attachment.type == "plan_mode_exit":
+            break
+        if message.attachment.type == "plan_mode":
+            count += 1
+    return count
 
 
 

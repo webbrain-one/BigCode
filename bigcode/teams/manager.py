@@ -16,7 +16,7 @@ from bigcode.teams.models import (
 )
 from bigcode.teams.progress import TeammateProgress
 from bigcode.teams.registry import AgentNameRegistry
-from bigcode.teams.shared_task import SharedTask, SharedTaskStore
+from bigcode.tasks import TaskStore
 
 if TYPE_CHECKING:
     from bigcode.agent.session import AgentSession
@@ -33,7 +33,6 @@ class TeamManager:
     def __init__(self, project_state_dir: Path, worktree_manager: Any = None, trace_manager: Any = None) -> None:
         self.project_state_dir = project_state_dir
         self._teams: dict[str, AgentTeam] = {}
-        self._task_stores: dict[str, SharedTaskStore] = {}
         self._mailboxes: dict[str, Mailbox] = {}
         self._inprocess_handles: dict[str, InProcessTeammateHandle] = {}
         self._pane_ids: dict[str, str] = {}
@@ -73,15 +72,11 @@ class TeamManager:
         )
         team.save()
 
-        task_store = SharedTaskStore(team_dir / "tasks.json")
-        task_store.init_empty()
-
         mailbox_dir = team_dir / "mailbox"
         mailbox_dir.mkdir(parents=True, exist_ok=True)
         mailbox = Mailbox(mailbox_dir)
 
         self._teams[slug] = team
-        self._task_stores[slug] = task_store
         self._mailboxes[slug] = mailbox
 
         log.info("Created team '%s' at %s (backend=%s)", slug, team_dir, backend.value)
@@ -100,17 +95,6 @@ class TeamManager:
 
     def team_dir(self, team_name: str) -> Path:
         return resolve_team_dir(self.project_state_dir, team_name)
-
-    def get_task_store(self, team_name: str) -> SharedTaskStore | None:
-        if team_name in self._task_stores:
-            return self._task_stores[team_name]
-        team_dir = resolve_team_dir(self.project_state_dir, team_name)
-        tasks_path = team_dir / "tasks.json"
-        if tasks_path.exists():
-            store = SharedTaskStore(tasks_path)
-            self._task_stores[team_name] = store
-            return store
-        return None
 
     def get_mailbox(self, team_name: str) -> Mailbox | None:
         if team_name in self._mailboxes:
@@ -175,6 +159,12 @@ class TeamManager:
             names = ", ".join(m.name for m in active)
             raise TeamError(f"Cannot delete team: active members: {names}")
 
+        TaskStore(self.project_state_dir).unassign_owner_tasks(
+            team.name,
+            [member.name for member in team.members],
+            "team deleted",
+        )
+
         for member in list(team.members):
             AgentNameRegistry.instance().unregister(member.name)
 
@@ -200,7 +190,6 @@ class TeamManager:
         self._remove_dir(team_dir)
 
         self._teams.pop(team_name, None)
-        self._task_stores.pop(team_name, None)
         self._mailboxes.pop(team_name, None)
 
         log.info("Deleted team '%s'", team_name)

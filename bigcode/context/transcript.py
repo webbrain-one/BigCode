@@ -50,6 +50,7 @@ class SessionState:
     team_name: str | None = None
     teammate_name: str | None = None
     team_role: str | None = None
+    plan_state: dict[str, Any] = field(default_factory=dict)
     seen_metadata_types: set[str] = field(default_factory=set, repr=False)
 
 
@@ -325,6 +326,9 @@ def _apply_metadata_row(state: SessionState, row: dict[str, Any]) -> bool:
         task_list_id = payload.get("task_list_id")
         state.task_list_id = str(task_list_id) if task_list_id else None
         return True
+    if metadata_type == "plan_state_set":
+        _apply_plan_state_snapshot(state, payload.get("plan_state", payload))
+        return True
     if metadata_type == "session_state_snapshot":
         _apply_session_state_snapshot(state, payload)
         return True
@@ -386,6 +390,14 @@ def _apply_session_state_snapshot(state: SessionState, payload: dict[str, Any]) 
         if key in payload:
             setattr(state, key, str(payload[key]) if payload.get(key) else None)
             state.seen_metadata_types.add("team_state_set")
+    _apply_plan_state_snapshot(state, payload.get("plan_state"))
+
+
+def _apply_plan_state_snapshot(state: SessionState, plan_state: Any) -> None:
+    if not isinstance(plan_state, dict):
+        return
+    state.plan_state = dict(plan_state)
+    state.seen_metadata_types.add("plan_state_set")
 
 
 def _dedupe_messages_first_wins(messages: list[MessageBase]) -> tuple[list[MessageBase], int]:

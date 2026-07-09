@@ -43,6 +43,7 @@ class SessionSnapshot:
     team_name: str | None = None
     teammate_name: str | None = None
     team_role: str | None = None
+    plan_state: dict[str, Any] = field(default_factory=dict)
     updated_at: float = field(default_factory=time.time)
     version: int = SNAPSHOT_VERSION
 
@@ -232,6 +233,9 @@ def _snapshot_from_dict(data: dict[str, Any]) -> SessionSnapshot | None:
     last_verification = data.get("last_verification")
     if not isinstance(last_verification, dict):
         last_verification = None
+    plan_state = data.get("plan_state") or {}
+    if not isinstance(plan_state, dict):
+        plan_state = {}
     return SessionSnapshot(
         session_id=session_id,
         cwd=str(data.get("cwd") or ""),
@@ -257,6 +261,7 @@ def _snapshot_from_dict(data: dict[str, Any]) -> SessionSnapshot | None:
         team_name=str(data["team_name"]) if data.get("team_name") else None,
         teammate_name=str(data["teammate_name"]) if data.get("teammate_name") else None,
         team_role=str(data["team_role"]) if data.get("team_role") else None,
+        plan_state=dict(plan_state),
         updated_at=float(data.get("updated_at") or 0.0),
         version=_int_or_zero(data.get("version")) or SNAPSHOT_VERSION,
     )

@@ -1,7 +1,10 @@
 """Built-in local slash command handlers."""
 from __future__ import annotations
 
+import os
 import shlex
+import subprocess
+from pathlib import Path
 from typing import Any
 
 from bigcode.context.compact import CompactDeps, apply_context_compact
@@ -78,19 +81,46 @@ async def handle_status(ctx: CommandContext) -> bool:
 
 
 async def handle_plan(ctx: CommandContext) -> bool:
+    parts = _split_args(ctx.args)
     if not ctx.session.plan_state.active:
         await EnterPlanModeTool().call(EmptyInput(), ctx.session.make_tool_context())
         ctx.ui.print(f"Entered Plan Mode: {ctx.session.plan_state.plan_file}")
-    else:
-        content = ctx.session.plan_store.read(ctx.session.session_id) or ""
-        ctx.ui.print(f"Plan file: {ctx.session.plan_state.plan_file}")
-        ctx.ui.print(content or "(empty)")
+        ctx.ui.print("Use /plan to view the plan, or /plan open to open it in your editor.")
+        if ctx.args and (not parts or parts[0] != "open"):
+            if ctx.repl is None:
+                ctx.ui.print("Cannot submit /plan prompt without an active REPL.")
+            else:
+                await ctx.repl.run_turn(ctx.args, allow_escape_cancel=True)
+        return False
+
+    plan_path = ctx.session.plan_state.plan_file or str(ctx.session.plan_store.get_path(ctx.session.session_id))
+    if parts and parts[0] == "open":
+        ctx.ui.print(_open_plan_file(Path(plan_path)))
+        return False
+
+    content = ctx.session.plan_store.read(ctx.session.session_id) or ""
+    ctx.ui.print("Current Plan")
+    ctx.ui.print(f"Plan file: {plan_path}")
+    ctx.ui.print(content or "(empty)")
     if ctx.args:
         if ctx.repl is None:
             ctx.ui.print("Cannot submit /plan prompt without an active REPL.")
         else:
             await ctx.repl.run_turn(ctx.args, allow_escape_cancel=True)
     return False
+
+
+def _open_plan_file(path: Path) -> str:
+    editor = os.environ.get("VISUAL") or os.environ.get("EDITOR")
+    if not editor:
+        return f"No EDITOR or VISUAL configured. Plan file: {path}"
+    try:
+        result = subprocess.run([*shlex.split(editor), str(path)], check=False)
+    except FileNotFoundError:
+        return f"Editor command not found: {editor}. Plan file: {path}"
+    if result.returncode != 0:
+        return f"Editor exited with status {result.returncode}. Plan file: {path}"
+    return f"Opened plan file: {path}"
 
 
 async def handle_compact(ctx: CommandContext) -> bool:

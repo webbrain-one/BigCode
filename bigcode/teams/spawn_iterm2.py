@@ -44,6 +44,7 @@ def spawn_iterm2_teammate(
     transcript_path: str = "",
     repo_root: str = "",
     project_state_dir: str = "",
+    task_list_id: str = "",
     permission_mode: str = "auto",
     max_turns: int | None = None,
 ) -> ITermPaneInfo:
@@ -60,6 +61,7 @@ def spawn_iterm2_teammate(
         transcript_path=transcript_path,
         repo_root=repo_root,
         project_state_dir=project_state_dir,
+        task_list_id=task_list_id,
         permission_mode=permission_mode,
         max_turns=max_turns,
     )

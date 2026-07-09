@@ -1,38 +1,53 @@
 from __future__ import annotations
 
+from typing import Any
+
 from pydantic import BaseModel
 
+from bigcode.tasks.store import task_to_public_dict
 from bigcode.tools.base import BaseTool, PermissionDecision, ToolExecutionContext, ToolResult, ValidationResult
 from bigcode.tools.permission_helpers import allow_with_mode_policy
+from bigcode.tools.task_common import has_task_store_context, resolve_task_store
 
 
 class TaskCreateInput(BaseModel):
-    title: str
+    subject: str | None = None
     description: str = ""
-    assignee: str = ""
+    active_form: str = ""
+    owner: str | None = None
+    metadata: dict[str, Any] | None = None
     blocks: list[str] | None = None
     blocked_by: list[str] | None = None
+
+    # Compatibility with the old team-only task tool.
+    title: str | None = None
+    assignee: str | None = None
 
 
 class TaskCreateTool(BaseTool[TaskCreateInput, dict]):
     name = "TaskCreate"
     description = (
-        "Create a shared task in the team's task board. "
-        "Supports dependency tracking with blocks/blocked_by fields."
+        "Create a task in the current task list. Use this for complex work with three or more steps, "
+        "multi-file changes, multiple requirements, Plan Mode follow-through, explicit user requests to track work, "
+        "or team coordination. Do not use it for single-step commands, simple Q&A, or trivial edits. "
+        "Fields: subject is the concise task name; description is the full context and acceptance detail; "
+        "active_form is the present-tense form shown while work is in progress; metadata stores structured extra context. "
+        "New tasks default to status=pending and no owner unless owner is provided. In a team, all teammates share this "
+        "task list and tasks may be assigned by owner."
     )
     input_model = TaskCreateInput
     permission_category = "state"
     state_effect = "app_state"
 
-    def __init__(self, team_manager, team_name, agent_name, backend_type=None):
+    def __init__(self, team_manager: Any | None = None, team_name: str | None = None, agent_name: str | None = None, backend_type: str | None = None):
         super().__init__()
-        self._team_manager = team_manager
-        self._team_name = team_name
-        self._agent_name = agent_name
+        self._legacy_team_manager = team_manager
+        self._legacy_team_name = team_name
+        self._legacy_agent_name = agent_name
         self._backend_type = backend_type
 
     def is_enabled(self, ctx: ToolExecutionContext) -> bool:
-        return self._team_manager is not None and self._team_manager.get_task_store(self._team_name) is not None
+        return has_task_store_context(ctx) or self._legacy_store() is not None
 
     def is_concurrency_safe(self, input: TaskCreateInput, ctx: ToolExecutionContext) -> bool:
         return False
@@ -41,36 +56,47 @@ class TaskCreateTool(BaseTool[TaskCreateInput, dict]):
         return False
 
     async def validate_input(self, input: TaskCreateInput, ctx: ToolExecutionContext) -> ValidationResult:
-        store = self._team_manager.get_task_store(self._team_name)
-        if store is None:
+        if not has_task_store_context(ctx) and self._legacy_store() is None:
             return ValidationResult(False, "Task store is not configured.")
-        if not input.title.strip():
-            return ValidationResult(False, "title must not be empty.")
+        if not _subject(input).strip():
+            return ValidationResult(False, "subject must not be empty.")
         return ValidationResult(True)
 
     async def check_permissions(self, input: TaskCreateInput, ctx: ToolExecutionContext) -> PermissionDecision:
         return allow_with_mode_policy(self, input, ctx, "Task state update allowed.")
 
     async def call(self, input: TaskCreateInput, ctx: ToolExecutionContext, on_progress=None) -> ToolResult[dict]:
-        store = self._team_manager.get_task_store(self._team_name)
-        assert store is not None
+        legacy = self._legacy_store()
+        if legacy is not None and not has_task_store_context(ctx):
+            task = legacy.create(
+                title=_subject(input),
+                description=input.description,
+                assignee=input.owner or input.assignee or "",
+                blocks=input.blocks,
+                blocked_by=input.blocked_by,
+                created_by=getattr(getattr(ctx, "agent_session", None), "teammate_name", None) or "",
+            )
+            return ToolResult({"task": task.to_dict(), "message": f"Created task #{task.id}: {task.title}"})
 
-        task = store.create(
-            title=input.title,
-            description=input.description,
-            assignee=input.assignee,
-            blocks=input.blocks,
-            blocked_by=input.blocked_by,
-            created_by=getattr(ctx.agent_session, "teammate_name", None) or "",
-        )
-
+        store, task_list_id = resolve_task_store(ctx)
+        task = store.create_task(task_list_id, input)
         return ToolResult(
             {
-                "task": {
-                    "id": task.id,
-                    "title": task.title,
-                    "status": task.status,
-                    "assignee": task.assignee or "(unassigned)",
-                }
+                "task_list_id": task_list_id,
+                "task": task_to_public_dict(task),
+                "message": f"Created task #{task.id}: {task.subject}",
             }
         )
+
+    def _legacy_store(self) -> Any | None:
+        manager = self._legacy_team_manager
+        if manager is None or not hasattr(manager, "get_task_store") or not self._legacy_team_name:
+            return None
+        try:
+            return manager.get_task_store(self._legacy_team_name)
+        except Exception:
+            return None
+
+
+def _subject(input: TaskCreateInput) -> str:
+    return (input.subject or input.title or "").strip()

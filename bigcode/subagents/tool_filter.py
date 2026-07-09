@@ -173,11 +173,10 @@ def build_teammate_tools(
                 if name in allowed_set
             }
 
+    for tool in (TaskCreateTool(), TaskGetTool(), TaskListTool(), TaskUpdateTool()):
+        filtered.setdefault(tool.name, tool)
+
     coordination_tools = [
-        TaskCreateTool(team_manager, team_name, agent_name),
-        TaskGetTool(team_manager, team_name, agent_name),
-        TaskListTool(team_manager, team_name, agent_name),
-        TaskUpdateTool(team_manager, team_name, agent_name),
         SendMessageTool(team_manager, team_name, agent_id, agent_name),
     ]
 

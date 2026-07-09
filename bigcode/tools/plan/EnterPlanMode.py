@@ -37,6 +37,7 @@ class EnterPlanModeTool(BaseTool[EmptyInput, dict]):
             raise RuntimeError("Plan state is not configured.")
         if ctx.plan_state.active:
             return ToolResult({"active": True, "plan_file": ctx.plan_state.plan_file})
+        reentered = bool(ctx.plan_state.has_exited_plan_mode)
         ctx.plan_state.pre_plan_permission_mode = ctx.permission_context.mode
         ctx.permission_context.mode = "plan"
         ctx.plan_state.active = True
@@ -44,4 +45,5 @@ class EnterPlanModeTool(BaseTool[EmptyInput, dict]):
         path.parent.mkdir(parents=True, exist_ok=True)
         ctx.plan_state.plan_file = str(path)
         ctx.plan_state.plan_slug = path.stem
-        return ToolResult({"active": True, "plan_file": str(path)})
+        ctx.plan_state.needs_reentry_attachment = reentered
+        return ToolResult({"active": True, "plan_file": str(path), "reentered": reentered})

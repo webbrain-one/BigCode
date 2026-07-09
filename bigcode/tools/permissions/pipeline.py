@@ -185,6 +185,13 @@ def check_mode_policy_for_target(
                 updated_input=target.raw,
                 decision_reason={"type": "mode"},
             )
+        if target.tool_name in {"PlanShow", "AskUserQuestion", "ExitPlanMode"}:
+            return PermissionDecision(
+                "allow",
+                message=f"{target.tool_name} allowed in Plan Mode.",
+                updated_input=target.raw,
+                decision_reason={"type": "mode"},
+            )
         if target.category == "state":
             try:
                 is_read_only = bool(tool.is_read_only(target.raw, ctx)) if tool is not None and target.raw is not None else False

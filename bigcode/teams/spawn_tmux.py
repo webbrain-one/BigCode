@@ -43,6 +43,7 @@ def build_cli_command(
     transcript_path: str = "",
     repo_root: str = "",
     project_state_dir: str = "",
+    task_list_id: str = "",
     permission_mode: str = "auto",
     max_turns: int | None = None,
 ) -> str:
@@ -71,6 +72,8 @@ def build_cli_command(
         env_parts.append(("BIGCODE_TEAM_REPO_ROOT", repo_root))
     if project_state_dir:
         env_parts.append(("BIGCODE_TEAM_PROJECT_STATE_DIR", project_state_dir))
+    if task_list_id:
+        env_parts.append(("BIGCODE_TASK_LIST_ID", task_list_id))
     if max_turns is not None:
         env_parts.append(("BIGCODE_TEAM_MAX_TURNS", str(max_turns)))
     env_prefix = " ".join(f"{key}={shlex.quote(value)}" for key, value in env_parts)
@@ -91,6 +94,7 @@ def spawn_tmux_teammate(
     transcript_path: str = "",
     repo_root: str = "",
     project_state_dir: str = "",
+    task_list_id: str = "",
     permission_mode: str = "auto",
     max_turns: int | None = None,
 ) -> TmuxPaneInfo:
@@ -135,6 +139,7 @@ def spawn_tmux_teammate(
         transcript_path=transcript_path,
         repo_root=repo_root,
         project_state_dir=project_state_dir,
+        task_list_id=task_list_id,
         permission_mode=permission_mode,
         max_turns=max_turns,
     )

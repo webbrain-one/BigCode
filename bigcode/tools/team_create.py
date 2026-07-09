@@ -3,6 +3,7 @@ from __future__ import annotations
 from pydantic import BaseModel
 
 from bigcode.subagents.tool_filter import apply_coordinator_filter
+from bigcode.tasks import TaskStore
 from bigcode.teams.backend_detect import BackendDetectionError
 from bigcode.tools.base import BaseTool, PermissionDecision, ToolExecutionContext, ToolResult, ValidationResult
 from bigcode.tools.permission_helpers import allow_with_mode_policy
@@ -25,13 +26,15 @@ class TeamCreateTool(BaseTool[TeamCreateInput, dict]):
         "When in doubt about whether a task warrants a team, prefer spawning a team.\n\n"
         "## Team Workflow\n\n"
         "1. **Create a team** with TeamCreate\n"
-        "2. **Spawn teammates with Agent using BOTH team_name and name** parameters "
+        "2. Use **TaskCreate** to create shared tasks in the team task list; the team coordinates through TaskList\n"
+        "3. **Spawn teammates with Agent using BOTH team_name and name** parameters "
         "— this is REQUIRED to create long-running team members\n"
-        "3. Teammates work independently and communicate via **SendMessage**\n"
-        "4. When a teammate finishes, it sends its result to \"lead\" via SendMessage, then goes idle\n"
-        "5. The teammate must commit deliverables that should enter the user's result in its own worktree and report the branch plus commit\n"
-        "6. The lead integrates the teammate commit into the current workspace, verifies the files are visible there, then calls TeamDelete only after integration\n"
-        "7. The lead reports that the result is integrated into the current workspace and left for user review/stage/commit\n\n"
+        "4. Teammates share the same TaskList; the lead may assign or reassign with TaskUpdate(owner=...), while teammates start work with TaskUpdate(status=\"in_progress\") or idle auto-claim\n"
+        "5. Use **SendMessage** for discussion, questions, blockers, and final integration details; do not use structured JSON messages as the primary status mechanism\n"
+        "6. When a teammate finishes, it marks its task completed, calls TaskList for more work, and sends relevant result details to \"lead\" via SendMessage\n"
+        "7. The teammate must commit deliverables that should enter the user's result in its own worktree and report the branch plus commit\n"
+        "8. The lead integrates the teammate commit into the current workspace, verifies the files are visible there, then calls TeamDelete only after integration\n"
+        "9. The lead reports that the result is integrated into the current workspace and left for user review/stage/commit\n\n"
         "## CRITICAL: Spawning Teammates\n\n"
         "To add a member to a team, you MUST pass both team_name and name to the Agent tool:\n"
         "```\nAgent({\n"
@@ -113,6 +116,10 @@ class TeamCreateTool(BaseTool[TeamCreateInput, dict]):
 
         session.team_name = team.name
         session.team_role = "lead"
+        session.task_list_id = team.name
+        task_store = TaskStore(session.config.project_state_dir)
+        task_store.ensure_tasks_dir(team.name)
+        task_store.reset_task_list(team.name)
         session._inject_team_workflow_reminder()
 
         coordinator_note = ""
@@ -126,6 +133,7 @@ class TeamCreateTool(BaseTool[TeamCreateInput, dict]):
         return ToolResult(
             {
                 "team_name": team.name,
+                "task_list_id": session.task_list_id,
                 "backend": backend.value,
                 "config_path": str(team.config_path),
             }
